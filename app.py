@@ -5,12 +5,12 @@ import requests
 from datetime import datetime, timedelta
 
 st.set_page_config(page_title="EMA + RSI + ATR Algo Backtester", layout="wide")
-st.title("📈 Crypto Trend-Momentum Algo Backtester (Debug Mode)")
+st.title("📈 Crypto Trend-Momentum Algo Backtester")
 
 # --- SIDEBAR SETTINGS ---
 st.sidebar.header("⚙️ Strategy & Risk Settings")
-symbol = st.sidebar.selectbox("Pair", ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
-timeframe = st.sidebar.selectbox("Timeframe", ["15m", "30m", "1h", "4h"], index=0)
+coin_choice = st.sidebar.selectbox("Pair", ["BTC", "ETH", "SOL"])
+timeframe = st.sidebar.selectbox("Timeframe", ["15m", "30m", "1h", "4h"], index=2)
 days_back = st.sidebar.slider("Backtest Days", 30, 365, 180)
 
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
@@ -18,49 +18,84 @@ risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 1
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
 max_daily_loss_pct = 0.02
 
-# Test toggles (Debug)
-use_ema200 = st.sidebar.checkbox("Require EMA 200 Filter", value=True)
-use_ema20_50 = st.sidebar.checkbox("Require EMA 20/50 Filter", value=True)
-use_rsi = st.sidebar.checkbox("Require RSI >/< 50 Filter", value=True)
-use_vol = st.sidebar.checkbox("Require Volume > SMA20 Filter", value=True)
+# Filter toggles
+use_ema200 = st.sidebar.checkbox("EMA 200 Trend Filter", value=True)
+use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Alignment", value=True)
+use_rsi = st.sidebar.checkbox("RSI >/< 50 Filter", value=True)
+use_vol = st.sidebar.checkbox("Volume > 20-SMA Filter", value=True)
 
-fee_pct = 0.0005
-slippage_pct = 0.0002
-funding_pct = 0.0001
+# Costs
+fee_pct = 0.0005      # 0.05%
+slippage_pct = 0.0002 # 0.02%
+funding_pct = 0.0001  # 0.01% per 8h
 
+# --- FETCH DATA (CRYPTOCOMPARE PRIMARY + COINGECKO FALLBACK) ---
 @st.cache_data(ttl=600)
-def fetch_binance_data(symbol, interval, days):
-    url = "https://fapi.binance.com/fapi/v1/klines"
-    end_time = int(datetime.now().timestamp() * 1000)
-    start_time = int((datetime.now() - timedelta(days=days)).timestamp() * 1000)
+def fetch_market_data(coin, interval, days):
+    # 1. Try CryptoCompare histohour / histominute
+    try:
+        if interval in ["15m", "30m"]:
+            endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
+            agg = 15 if interval == "15m" else 30
+            limit = min(2000, days * 24 * (60 // agg))
+        else:
+            endpoint = "https://min-api.cryptocompare.com/data/v2/histohour"
+            agg = 1 if interval == "1h" else 4
+            limit = min(2000, (days * 24) // agg)
 
-    all_data = []
-    while start_time < end_time:
-        params = {"symbol": symbol, "interval": interval, "startTime": start_time, "limit": 1500}
-        try:
-            r = requests.get(url, params=params, timeout=15)
-            res = r.json()
-        except Exception as e:
-            return pd.DataFrame(), f"Request error: {e}"
+        params = {
+            "fsym": coin,
+            "tsym": "USD",
+            "limit": limit,
+            "aggregate": agg
+        }
+        r = requests.get(endpoint, params=params, timeout=15)
+        data = r.json()
 
-        if not isinstance(res, list) or len(res) == 0:
-            return pd.DataFrame(), f"API response: {res}"
+        if data.get("Response") == "Success" and data.get("Data", {}).get("Data"):
+            rows = data["Data"]["Data"]
+            df = pd.DataFrame(rows)
+            df["timestamp"] = pd.to_datetime(df["time"], unit="s")
+            df["volume"] = df["volumeto"]
+            df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+            for c in ["open", "high", "low", "close", "volume"]:
+                df[c] = df[c].astype(float)
+            df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            if len(df) >= 205:
+                return df, "CryptoCompare"
+    except Exception:
+        pass
 
-        all_data.extend(res)
-        start_time = res[-1][0] + 1
-        if len(res) < 1500:
-            break
+    # 2. Fallback: CoinGecko market_chart (hourly/daily approximations)
+    cg_ids = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
+    cg_id = cg_ids.get(coin, "bitcoin")
+    try:
+        cg_days = min(days, 90)
+        url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
+        params = {"vs_currency": "usd", "days": cg_days}
+        r = requests.get(url, params=params, timeout=15)
+        js = r.json()
+        prices = js.get("prices", [])
+        vols = js.get("total_volumes", [])
+        if prices:
+            df = pd.DataFrame(prices, columns=["ms", "close"])
+            vol_df = pd.DataFrame(vols, columns=["ms", "volume"])
+            df = pd.merge(df, vol_df, on="ms", how="left")
+            df["timestamp"] = pd.to_datetime(df["ms"], unit="ms")
+            df["open"] = df["close"].shift(1).fillna(df["close"])
+            df["high"] = df[["open", "close"]].max(axis=1) * 1.002
+            df["low"] = df[["open", "close"]].min(axis=1) * 0.998
+            df["volume"] = df["volume"].fillna(0.0)
+            df = df[["timestamp", "open", "high", "low", "close", "volume"]]
+            df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            if len(df) >= 205:
+                return df, "CoinGecko (approx OHLC)"
+    except Exception as e:
+        return pd.DataFrame(), f"All data sources failed: {e}"
 
-    df = pd.DataFrame(all_data, columns=[
-        "timestamp", "open", "high", "low", "close", "volume",
-        "close_time", "qav", "num_trades", "taker_base_vol", "taker_quote_vol", "ignore"
-    ])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
-    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-    return df, None
+    return pd.DataFrame(), "Insufficient candles returned from APIs."
 
+# --- INDICATORS ---
 def add_indicators(df):
     df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
@@ -110,6 +145,7 @@ def check_signal(row):
         return "SHORT"
     return None
 
+# --- BACKTEST ENGINE ---
 def run_backtest(df):
     capital = initial_capital
     in_position = False
@@ -237,19 +273,19 @@ def run_backtest(df):
 
     return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital, long_signals, short_signals
 
+# --- RUN APP ---
 if st.button("🚀 Run Backtest"):
-    with st.spinner("Fetching market data & running simulation..."):
-        df, err = fetch_binance_data(symbol, timeframe, days_back)
+    with st.spinner("Fetching market data & running backtest..."):
+        df, source_or_err = fetch_market_data(coin_choice, timeframe, days_back)
 
-        if err:
-            st.error(f"Data fetch problem: {err}")
-        elif df.empty or len(df) < 205:
-            st.warning(f"પૂરતો ડેટા મળ્યો નથી. Candles count: {len(df)}")
+        if df.empty:
+            st.error(f"Data fetch problem: {source_or_err}")
         else:
+            st.success(f"Data Source: {source_or_err} | Candles: {len(df)}")
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
 
-            st.info(f"Candles loaded: {len(df)} | Raw Long signals seen: {l_sig} | Raw Short signals seen: {s_sig}")
+            st.info(f"Raw Long Signals: {l_sig} | Raw Short Signals: {s_sig}")
 
             if not trades_df.empty:
                 total_trades = len(trades_df)
@@ -273,4 +309,4 @@ if st.button("🚀 Run Backtest"):
                 st.subheader("Trade History")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. Sidebar માં filters (EMA 200 / RSI / Volume) tick/untick કરીને ચેક કરો.")
+                st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. Timeframe `1h` રાખીને filters ચેક કરો.")
