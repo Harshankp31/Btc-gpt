@@ -5,8 +5,8 @@ import requests
 from datetime import datetime, timedelta
 import time
 
-st.set_page_config(page_title="ETH 30m/3m 21 EMA Backtester", layout="wide")
-st.title("⚡ ETH 21 EMA Backtester (30m Trend + 3m Pattern Entry)")
+st.set_page_config(page_title="ETH 30m Trend + 3m Pattern Backtester", layout="wide")
+st.title("⚡ ETH 30m Trend + 3m Pattern Backtester (No 3m Trend)")
 
 # --- SIDEBAR SETTINGS ---
 st.sidebar.header("⚙️ Strategy & Risk Settings")
@@ -16,7 +16,7 @@ initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 3.0, 1.0, 0.1) / 100
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 10, 5)
 
-ema_len = st.sidebar.number_input("EMA Period", min_value=5, max_value=100, value=21, step=1)
+ema_len = st.sidebar.number_input("30m EMA Period", min_value=5, max_value=100, value=21, step=1)
 min_opp_candles = st.sidebar.number_input("Min Consecutive Opposite Candles", min_value=3, max_value=10, value=3, step=1)
 
 sl_points = st.sidebar.number_input("Stop-Loss (points)", min_value=5.0, max_value=200.0, value=20.0, step=1.0)
@@ -39,7 +39,6 @@ def fetch_cc_3m(days):
     sec_per_candle = agg * 60
 
     now_ts = int(datetime.now().timestamp())
-    # Extra 2 days buffer so 30m 21 EMA is warmed up
     target_start_ts = int((datetime.now() - timedelta(days=days + 2)).timestamp())
     to_ts = now_ts
 
@@ -163,14 +162,13 @@ def get_eth_3m_data(days):
             errs.append(str(e))
     return (pd.DataFrame(), ""), " | ".join(errs)
 
-# --- BUILD 30M TREND + 3M INDICATORS ---
+# --- BUILD 30M TREND + 3M CANDLES (NO 3M TREND FILTER) ---
 def prepare_mtf_data(df_3m, ema_period, requested_days):
     df_3m = df_3m.copy()
-    df_3m["ema21_3m"] = df_3m["close"].ewm(span=ema_period, adjust=False).mean()
     df_3m["is_green"] = df_3m["close"] > df_3m["open"]
     df_3m["is_red"] = df_3m["close"] < df_3m["open"]
 
-    # Resample to 30m for Rule 2 trend check
+    # Trend is checked ONLY on 30m using 21 EMA
     df_30m = (
         df_3m.set_index("timestamp")
         .resample("30min")
@@ -178,41 +176,36 @@ def prepare_mtf_data(df_3m, ema_period, requested_days):
         .dropna(subset=["close"])
         .reset_index()
     )
-    df_30m["ema21_30m"] = df_30m["close"].ewm(span=ema_period, adjust=False).mean()
+    df_30m["ema_30m"] = df_30m["close"].ewm(span=ema_period, adjust=False).mean()
     df_30m["trend_30m"] = np.where(
-        df_30m["close"] > df_30m["ema21_30m"], "UP",
-        np.where(df_30m["close"] < df_30m["ema21_30m"], "DOWN", "FLAT")
+        df_30m["close"] > df_30m["ema_30m"], "UP",
+        np.where(df_30m["close"] < df_30m["ema_30m"], "DOWN", "FLAT")
     )
 
-    # Map each 3m candle to its latest completed 30m bucket
     df_3m["bucket_30m"] = df_3m["timestamp"].dt.floor("30min")
-    trend_map = df_30m.set_index("timestamp")[["ema21_30m", "trend_30m"]].shift(1)
-
+    trend_map = df_30m.set_index("timestamp")[["ema_30m", "trend_30m"]].shift(1)
     df_3m = pd.merge(df_3m, trend_map, left_on="bucket_30m", right_index=True, how="left")
 
     cutoff = df_3m["timestamp"].max() - timedelta(days=requested_days)
     df_3m = df_3m[df_3m["timestamp"] >= cutoff].reset_index(drop=True)
     return df_3m
 
-# --- DETECT SETUP & CROSSOVER ENTRY ---
+# --- DETECT 3M CANDLE PATTERN ONLY (NO 3M TREND CHECK) ---
 def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
     """
-    Uptrend (LONG):
-      - Candles went below 21 EMA (3m)
-      - Pattern: 1 green candle followed by >= min_opp consecutive red candles
-      - Breakout level = max(first_green_candle.high, second_red_candle.high)
+    30m Uptrend (LONG):
+      - 3m pattern: 1 green candle followed by >= min_opp consecutive red candles
+      - Trigger level = max(first_green.high, second_red.high)
 
-    Downtrend (SHORT):
-      - Candles went above 21 EMA (3m)
-      - Pattern: 1 red candle followed by >= min_opp consecutive green candles
-      - Breakdown level = min(first_red_candle.low, second_green_candle.low)
+    30m Downtrend (SHORT):
+      - 3m pattern: 1 red candle followed by >= min_opp consecutive green candles
+      - Trigger level = min(first_red.low, second_green.low)
     """
     n = len(window_df)
     if n < 1 + min_opp:
         return None
 
     if trend_dir == "UP":
-        # Scan backwards for streak of >= min_opp consecutive red candles
         red_end = n - 1
         if not window_df.iloc[red_end]["is_red"]:
             return None
@@ -221,8 +214,7 @@ def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
         while red_start - 1 >= 0 and window_df.iloc[red_start - 1]["is_red"]:
             red_start -= 1
 
-        red_count = red_end - red_start + 1
-        if red_count < min_opp:
+        if (red_end - red_start + 1) < min_opp:
             return None
 
         green_idx = red_start - 1
@@ -234,16 +226,10 @@ def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
         if second_red_idx > red_end:
             return None
 
-        pattern_slice = window_df.iloc[green_idx : red_end + 1]
-        went_below_ema = (pattern_slice["low"] < pattern_slice["ema21_3m"]).any() or (pattern_slice["close"] < pattern_slice["ema21_3m"]).any()
-        if not went_below_ema:
-            return None
-
         trigger_high = max(float(window_df.iloc[green_idx]["high"]), float(window_df.iloc[second_red_idx]["high"]))
         return ("LONG", trigger_high)
 
     elif trend_dir == "DOWN":
-        # Scan backwards for streak of >= min_opp consecutive green candles
         green_end = n - 1
         if not window_df.iloc[green_end]["is_green"]:
             return None
@@ -252,8 +238,7 @@ def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
         while green_start - 1 >= 0 and window_df.iloc[green_start - 1]["is_green"]:
             green_start -= 1
 
-        green_count = green_end - green_start + 1
-        if green_count < min_opp:
+        if (green_end - green_start + 1) < min_opp:
             return None
 
         red_idx = green_start - 1
@@ -263,11 +248,6 @@ def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
         first_green_idx = green_start
         second_green_idx = green_start + 1
         if second_green_idx > green_end:
-            return None
-
-        pattern_slice = window_df.iloc[red_idx : green_end + 1]
-        went_above_ema = (pattern_slice["high"] > pattern_slice["ema21_3m"]).any() or (pattern_slice["close"] > pattern_slice["ema21_3m"]).any()
-        if not went_above_ema:
             return None
 
         trigger_low = min(float(window_df.iloc[red_idx]["low"]), float(window_df.iloc[second_green_idx]["low"]))
@@ -396,7 +376,6 @@ def run_custom_eth_backtest(df):
             pending_side = None
             continue
 
-        # Check if pending breakout/breakdown level is crossed on current candle
         if pending_side is not None and i <= pending_expire_idx:
             crossed = False
             raw_fill = pending_level
@@ -441,7 +420,6 @@ def run_custom_eth_backtest(df):
         elif i > pending_expire_idx:
             pending_side = None
 
-        # Evaluate completed candles up to i-1 for pattern setup
         trend_30m = row["trend_30m"]
         if trend_30m in ["UP", "DOWN"]:
             win_df = df.iloc[i - lookback_window : i]
@@ -453,15 +431,15 @@ def run_custom_eth_backtest(df):
     return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital
 
 # --- RUN BUTTON ---
-if st.button("🚀 Run Custom ETH 30m/3m Backtest"):
-    with st.spinner("Fetching ETH 3m data & evaluating 30m trend + 3m pattern..."):
+if st.button("🚀 Run Backtest (30m Trend Only)"):
+    with st.spinner("Fetching ETH 3m data & running 30m trend + 3m pattern..."):
         (df_raw, src_info), err = get_eth_3m_data(days_back)
 
         if df_raw.empty:
             st.error(f"Data fetch error: {err}")
         else:
             df_mtf = prepare_mtf_data(df_raw, int(ema_len), days_back)
-            st.success(f"Source: {src_info} | 3m Candles: {len(df_mtf)} | {ema_len} EMA | SL: {sl_points} pts | TP1/TP2: {tp1_points}/{tp2_points} pts")
+            st.success(f"Source: {src_info} | 3m Candles: {len(df_mtf)} | 30m {ema_len} EMA Trend Only | SL: {sl_points} pts | TP1/TP2: {tp1_points}/{tp2_points} pts")
 
             trades_df, eq_df, final_cap = run_custom_eth_backtest(df_mtf)
 
@@ -497,4 +475,4 @@ if st.button("🚀 Run Custom ETH 30m/3m Backtest"):
                 st.subheader("Trade History")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("આ સમયગાળામાં આ ચોક્કસ pattern અને crossover નિયમો મુજબ કોઈ ટ્રેડ મળ્યો નથી. Days વધારીને તપાસો.")
+                st.warning("આ સમયગાળામાં કોઈ ટ્રેડ મળ્યો નથી.")
