@@ -5,60 +5,55 @@ import requests
 from datetime import datetime, timedelta
 import time
 
-st.set_page_config(page_title="5-Year Crypto EMA Pullback Backtester", layout="wide")
-st.title("⏳ 5-Year Real Data EMA Pullback Backtester")
+st.set_page_config(page_title="ETH 30m/3m 21 EMA Backtester", layout="wide")
+st.title("⚡ ETH 21 EMA Backtester (30m Trend + 3m Pattern Entry)")
 
 # --- SIDEBAR SETTINGS ---
-st.sidebar.header("⚙️ 5-Year Backtest Settings")
-coin_choice = st.sidebar.selectbox("Pair", ["BTC", "ETH", "SOL"])
-timeframe = st.sidebar.selectbox("Timeframe (5-yr recommended: 1h / 4h)", ["4h", "1h", "30m", "15m"], index=0)
-days_back = st.sidebar.slider("Backtest Days (5 Years = 1825)", 90, 1825, 1825, step=15)
+st.sidebar.header("⚙️ Strategy & Risk Settings")
+days_back = st.sidebar.slider("3m Backtest Days", 15, 180, 60, step=15)
 
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
-risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
-leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
+risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 3.0, 1.0, 0.1) / 100
+leverage = st.sidebar.slider("Max Leverage (x)", 1, 10, 5)
 
-pullback_ema = st.sidebar.selectbox("Pullback Zone EMA", ["EMA 20", "EMA 50"], index=0)
-band_pct = st.sidebar.slider("Pullback Proximity Band (%)", 0.1, 2.5, 0.5, 0.1) / 100
-sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.6, 2.5, 1.2, 0.1)
-rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.0, 0.25)
-max_daily_loss_pct = 0.02
+ema_len = st.sidebar.number_input("EMA Period", min_value=5, max_value=100, value=21, step=1)
+min_opp_candles = st.sidebar.number_input("Min Consecutive Opposite Candles", min_value=3, max_value=10, value=3, step=1)
 
-use_ema200 = st.sidebar.checkbox("EMA 200 Trend Filter", value=True)
-use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Trend Alignment", value=True)
-use_vol = st.sidebar.checkbox("Volume > 20-SMA Confirmation", value=False)
+sl_points = st.sidebar.number_input("Stop-Loss (points)", min_value=5.0, max_value=200.0, value=20.0, step=1.0)
+tp1_points = st.sidebar.number_input("Partial TP1 Target (points)", min_value=10.0, max_value=300.0, value=40.0, step=1.0)
+tp2_points = st.sidebar.number_input("Final TP2 Target (points)", min_value=15.0, max_value=400.0, value=60.0, step=1.0)
+partial_close_pct = st.sidebar.slider("Partial Book at TP1 (%)", 10, 90, 50, step=5) / 100
+
+max_daily_sl = st.sidebar.number_input("Max Daily Stop-Losses", min_value=1, max_value=10, value=3, step=1)
+exclude_weekends = st.sidebar.checkbox("Exclude Weekends (Sat & Sun)", value=True)
 
 st.sidebar.header("💸 Execution Costs")
 fee_pct = st.sidebar.number_input("Taker Fee (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01) / 100
 slippage_pct = st.sidebar.number_input("Slippage per Side (%)", min_value=0.0, max_value=0.5, value=0.02, step=0.01) / 100
 funding_pct = 0.0001  # 0.01% per 8h
 
-# --- SOURCE 1: CRYPTOCOMPARE ---
-def try_cryptocompare(coin, interval, days):
-    if interval in ["15m", "30m"]:
-        endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
-        agg = 15 if interval == "15m" else 30
-        sec_per_candle = agg * 60
-    else:
-        endpoint = "https://min-api.cryptocompare.com/data/v2/histohour"
-        agg = 1 if interval == "1h" else 4
-        sec_per_candle = agg * 3600
+# --- FETCH 3M DATA (CRYPTOCOMPARE + BINANCE FALLBACK) ---
+def fetch_cc_3m(days):
+    endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
+    agg = 3
+    sec_per_candle = agg * 60
 
     now_ts = int(datetime.now().timestamp())
-    target_start_ts = int((datetime.now() - timedelta(days=days)).timestamp())
+    # Extra 2 days buffer so 30m 21 EMA is warmed up
+    target_start_ts = int((datetime.now() - timedelta(days=days + 2)).timestamp())
     to_ts = now_ts
 
-    all_frames = []
+    frames = []
     batches = 0
-    max_batches = 45
+    max_batches = 80
 
     while to_ts > target_start_ts and batches < max_batches:
         batches += 1
-        remaining_candles = max(1, (to_ts - target_start_ts) // sec_per_candle)
-        limit = int(min(2000, remaining_candles + 20))
+        remaining = max(1, (to_ts - target_start_ts) // sec_per_candle)
+        limit = int(min(2000, remaining + 20))
 
         params = {
-            "fsym": coin,
+            "fsym": "ETH",
             "tsym": "USD",
             "limit": limit,
             "aggregate": agg,
@@ -67,72 +62,64 @@ def try_cryptocompare(coin, interval, days):
 
         r = requests.get(endpoint, params=params, timeout=20)
         js = r.json()
-
         if js.get("Response") != "Success":
-            raise RuntimeError(f"CryptoCompare: {js.get('Message', 'API error')}")
+            raise RuntimeError(f"CryptoCompare 3m: {js.get('Message', 'API error')}")
 
         rows = js.get("Data", {}).get("Data", [])
         if not rows:
             break
 
-        batch_df = pd.DataFrame(rows)
-        all_frames.append(batch_df)
+        bdf = pd.DataFrame(rows)
+        frames.append(bdf)
 
-        earliest_time = int(batch_df["time"].min())
-        if earliest_time >= to_ts:
+        earliest = int(bdf["time"].min())
+        if earliest >= to_ts:
             break
-        to_ts = earliest_time - sec_per_candle
-        time.sleep(0.15)
+        to_ts = earliest - sec_per_candle
+        time.sleep(0.1)
 
-    if not all_frames:
-        raise RuntimeError("CryptoCompare returned empty data")
+    if not frames:
+        raise RuntimeError("No 3m candles from CryptoCompare")
 
-    df = pd.concat(all_frames, ignore_index=True)
+    df = pd.concat(frames, ignore_index=True)
     df = df[df["time"] >= target_start_ts].copy()
     df["timestamp"] = pd.to_datetime(df["time"], unit="s")
     df["volume"] = df["volumeto"]
     df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
-
     for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
 
     df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-    if len(df) < 205:
-        raise RuntimeError(f"CryptoCompare returned only {len(df)} candles")
+    if len(df) < 100:
+        raise RuntimeError(f"Insufficient 3m candles: {len(df)}")
+    return df, f"CryptoCompare 3m ({batches} batches)"
 
-    return df, f"CryptoCompare ({batches} batches)"
-
-# --- SOURCE 2: BINANCE PUBLIC KLINES ---
-def try_binance_klines(coin, interval, days):
-    symbol_map = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT"}
-    symbol = symbol_map.get(coin, "BTCUSDT")
-
+def fetch_binance_3m(days):
     endpoints = [
         "https://api.binance.com/api/v3/klines",
         "https://data-api.binance.vision/api/v3/klines",
         "https://fapi.binance.com/fapi/v1/klines"
     ]
-
-    start_ms = int((datetime.now() - timedelta(days=days)).timestamp() * 1000)
+    start_ms = int((datetime.now() - timedelta(days=days + 2)).timestamp() * 1000)
     end_ms = int(datetime.now().timestamp() * 1000)
 
-    for base_url in endpoints:
+    for url in endpoints:
         all_rows = []
-        cur_start = start_ms
+        cur = start_ms
         batches = 0
         ok = True
 
-        while cur_start < end_ms and batches < 120:
+        while cur < end_ms and batches < 200:
             batches += 1
             params = {
-                "symbol": symbol,
-                "interval": interval,
-                "startTime": cur_start,
+                "symbol": "ETHUSDT",
+                "interval": "3m",
+                "startTime": cur,
                 "endTime": end_ms,
                 "limit": 1000
             }
             try:
-                r = requests.get(base_url, params=params, timeout=15)
+                r = requests.get(url, params=params, timeout=15)
                 res = r.json()
             except Exception:
                 ok = False
@@ -143,17 +130,15 @@ def try_binance_klines(coin, interval, days):
                 break
 
             all_rows.extend(res)
-            last_open_time = int(res[-1][0])
-            next_start = last_open_time + 1
-            if next_start <= cur_start:
+            last_open = int(res[-1][0])
+            if last_open + 1 <= cur:
                 break
-            cur_start = next_start
-
+            cur = last_open + 1
             if len(res) < 1000:
                 break
-            time.sleep(0.1)
+            time.sleep(0.08)
 
-        if ok and len(all_rows) >= 205:
+        if ok and len(all_rows) >= 100:
             df = pd.DataFrame(all_rows, columns=[
                 "open_time", "open", "high", "low", "close", "volume",
                 "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
@@ -163,310 +148,353 @@ def try_binance_klines(coin, interval, days):
                 df[c] = df[c].astype(float)
             df = df[["timestamp", "open", "high", "low", "close", "volume"]]
             df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            if len(df) >= 205:
-                host = base_url.split("/")[2]
-                return df, f"Binance ({host}, {batches} batches)"
+            if len(df) >= 100:
+                return df, f"Binance 3m ({url.split('/')[2]}, {batches} batches)"
 
-    raise RuntimeError("Binance public klines unavailable or blocked")
+    raise RuntimeError("Binance 3m klines unavailable")
 
-# --- SOURCE 3: COINGECKO FALLBACK ---
-def try_coingecko(coin, days):
-    cg_ids = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
-    cg_id = cg_ids.get(coin, "bitcoin")
-    cg_days = min(days, 365)
-
-    url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
-    params = {"vs_currency": "usd", "days": cg_days}
-    r = requests.get(url, params=params, timeout=20)
-    js = r.json()
-
-    prices = js.get("prices", [])
-    vols = js.get("total_volumes", [])
-    if not prices:
-        raise RuntimeError(f"CoinGecko error: {js}")
-
-    df = pd.DataFrame(prices, columns=["ms", "close"])
-    vol_df = pd.DataFrame(vols, columns=["ms", "volume"])
-    df = pd.merge(df, vol_df, on="ms", how="left")
-    df["timestamp"] = pd.to_datetime(df["ms"], unit="ms")
-    df["open"] = df["close"].shift(1).fillna(df["close"])
-    df["high"] = df[["open", "close"]].max(axis=1) * 1.002
-    df["low"] = df[["open", "close"]].min(axis=1) * 0.998
-    df["volume"] = df["volume"].fillna(0.0)
-    df = df[["timestamp", "open", "high", "low", "close", "volume"]]
-    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-
-    if len(df) < 205:
-        raise RuntimeError(f"CoinGecko returned only {len(df)} candles")
-
-    return df, f"CoinGecko ({cg_days}d approx OHLC)"
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_historical_data(coin, interval, days):
-    errors = []
-
-    for fn in [
-        lambda: try_cryptocompare(coin, interval, days),
-        lambda: try_binance_klines(coin, interval, days),
-        lambda: try_coingecko(coin, days),
-    ]:
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_eth_3m_data(days):
+    errs = []
+    for fn in [lambda: fetch_cc_3m(days), lambda: fetch_binance_3m(days)]:
         try:
             return fn(), None
         except Exception as e:
-            errors.append(str(e))
+            errs.append(str(e))
+    return (pd.DataFrame(), ""), " | ".join(errs)
 
-    return (pd.DataFrame(), ""), " | ".join(errors)
+# --- BUILD 30M TREND + 3M INDICATORS ---
+def prepare_mtf_data(df_3m, ema_period, requested_days):
+    df_3m = df_3m.copy()
+    df_3m["ema21_3m"] = df_3m["close"].ewm(span=ema_period, adjust=False).mean()
+    df_3m["is_green"] = df_3m["close"] > df_3m["open"]
+    df_3m["is_red"] = df_3m["close"] < df_3m["open"]
 
-# --- INDICATORS ---
-def add_indicators(df):
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
+    # Resample to 30m for Rule 2 trend check
+    df_30m = (
+        df_3m.set_index("timestamp")
+        .resample("30min")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["close"])
+        .reset_index()
+    )
+    df_30m["ema21_30m"] = df_30m["close"].ewm(span=ema_period, adjust=False).mean()
+    df_30m["trend_30m"] = np.where(
+        df_30m["close"] > df_30m["ema21_30m"], "UP",
+        np.where(df_30m["close"] < df_30m["ema21_30m"], "DOWN", "FLAT")
+    )
 
-    high_low = df["high"] - df["low"]
-    high_close = (df["high"] - df["close"].shift()).abs()
-    low_close = (df["low"] - df["close"].shift()).abs()
-    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df["atr"] = tr.rolling(window=14).mean()
+    # Map each 3m candle to its latest completed 30m bucket
+    df_3m["bucket_30m"] = df_3m["timestamp"].dt.floor("30min")
+    trend_map = df_30m.set_index("timestamp")[["ema21_30m", "trend_30m"]].shift(1)
 
-    df["vol_sma20"] = df["volume"].rolling(window=20).mean()
-    return df
+    df_3m = pd.merge(df_3m, trend_map, left_on="bucket_30m", right_index=True, how="left")
 
-def check_pullback_signal(row):
-    if pd.isna(row["atr"]) or pd.isna(row["ema20"]) or pd.isna(row["ema50"]) or row["atr"] <= 0:
+    cutoff = df_3m["timestamp"].max() - timedelta(days=requested_days)
+    df_3m = df_3m[df_3m["timestamp"] >= cutoff].reset_index(drop=True)
+    return df_3m
+
+# --- DETECT SETUP & CROSSOVER ENTRY ---
+def detect_pattern_trigger_level(window_df, trend_dir, min_opp):
+    """
+    Uptrend (LONG):
+      - Candles went below 21 EMA (3m)
+      - Pattern: 1 green candle followed by >= min_opp consecutive red candles
+      - Breakout level = max(first_green_candle.high, second_red_candle.high)
+
+    Downtrend (SHORT):
+      - Candles went above 21 EMA (3m)
+      - Pattern: 1 red candle followed by >= min_opp consecutive green candles
+      - Breakdown level = min(first_red_candle.low, second_green_candle.low)
+    """
+    n = len(window_df)
+    if n < 1 + min_opp:
         return None
 
-    pb_ema = row["ema20"] if pullback_ema == "EMA 20" else row["ema50"]
-    vol_ok = True if not use_vol else (not pd.isna(row["vol_sma20"]) and row["volume"] > row["vol_sma20"])
+    if trend_dir == "UP":
+        # Scan backwards for streak of >= min_opp consecutive red candles
+        red_end = n - 1
+        if not window_df.iloc[red_end]["is_red"]:
+            return None
 
-    long_trend = True
-    short_trend = True
+        red_start = red_end
+        while red_start - 1 >= 0 and window_df.iloc[red_start - 1]["is_red"]:
+            red_start -= 1
 
-    if use_ema200:
-        long_trend = long_trend and (row["close"] > row["ema200"])
-        short_trend = short_trend and (row["close"] < row["ema200"])
+        red_count = red_end - red_start + 1
+        if red_count < min_opp:
+            return None
 
-    if use_ema20_50:
-        long_trend = long_trend and (row["ema20"] > row["ema50"])
-        short_trend = short_trend and (row["ema20"] < row["ema50"])
+        green_idx = red_start - 1
+        if green_idx < 0 or not window_df.iloc[green_idx]["is_green"]:
+            return None
 
-    long_pb = (row["low"] <= pb_ema * (1 + band_pct)) and (row["close"] > pb_ema) and (row["close"] > row["open"])
-    short_pb = (row["high"] >= pb_ema * (1 - band_pct)) and (row["close"] < pb_ema) and (row["close"] < row["open"])
+        first_red_idx = red_start
+        second_red_idx = red_start + 1
+        if second_red_idx > red_end:
+            return None
 
-    if long_trend and long_pb and vol_ok:
-        return "LONG"
-    if short_trend and short_pb and vol_ok:
-        return "SHORT"
+        pattern_slice = window_df.iloc[green_idx : red_end + 1]
+        went_below_ema = (pattern_slice["low"] < pattern_slice["ema21_3m"]).any() or (pattern_slice["close"] < pattern_slice["ema21_3m"]).any()
+        if not went_below_ema:
+            return None
+
+        trigger_high = max(float(window_df.iloc[green_idx]["high"]), float(window_df.iloc[second_red_idx]["high"]))
+        return ("LONG", trigger_high)
+
+    elif trend_dir == "DOWN":
+        # Scan backwards for streak of >= min_opp consecutive green candles
+        green_end = n - 1
+        if not window_df.iloc[green_end]["is_green"]:
+            return None
+
+        green_start = green_end
+        while green_start - 1 >= 0 and window_df.iloc[green_start - 1]["is_green"]:
+            green_start -= 1
+
+        green_count = green_end - green_start + 1
+        if green_count < min_opp:
+            return None
+
+        red_idx = green_start - 1
+        if red_idx < 0 or not window_df.iloc[red_idx]["is_red"]:
+            return None
+
+        first_green_idx = green_start
+        second_green_idx = green_start + 1
+        if second_green_idx > green_end:
+            return None
+
+        pattern_slice = window_df.iloc[red_idx : green_end + 1]
+        went_above_ema = (pattern_slice["high"] > pattern_slice["ema21_3m"]).any() or (pattern_slice["close"] > pattern_slice["ema21_3m"]).any()
+        if not went_above_ema:
+            return None
+
+        trigger_low = min(float(window_df.iloc[red_idx]["low"]), float(window_df.iloc[second_green_idx]["low"]))
+        return ("SHORT", trigger_low)
+
     return None
 
 # --- BACKTEST ENGINE ---
-def run_backtest(df):
+def run_custom_eth_backtest(df):
     capital = initial_capital
     in_position = False
     pos_type = None
-    raw_entry_price = 0.0
     entry_price = 0.0
     sl_price = 0.0
-    tp_price = 0.0
-    liq_price = 0.0
-    qty = 0.0
+    tp1_price = 0.0
+    tp2_price = 0.0
+    total_qty = 0.0
+    rem_qty = 0.0
+    tp1_hit = False
     entry_time = None
 
-    consecutive_losses = 0
-    cooldown_candles = 0
-    current_day = None
-    daily_start_capital = capital
-    daily_locked = False
+    realized_gross = 0.0
+    realized_fees = 0.0
+    realized_slip = 0.0
 
-    long_signals = 0
-    short_signals = 0
+    pending_side = None
+    pending_level = None
+    pending_expire_idx = -1
+
+    current_day = None
+    daily_sl_count = 0
     trades = []
     equity_curve = []
 
-    for i in range(201, len(df)):
+    lookback_window = 15
+
+    for i in range(lookback_window, len(df)):
         row = df.iloc[i]
-        day = row["timestamp"].date()
+        ts = row["timestamp"]
+        day = ts.date()
 
         if day != current_day:
             current_day = day
-            daily_start_capital = capital
-            daily_locked = False
+            daily_sl_count = 0
 
-        equity_curve.append({"timestamp": row["timestamp"], "equity": capital})
-
-        if cooldown_candles > 0:
-            cooldown_candles -= 1
-            continue
+        equity_curve.append({"timestamp": ts, "equity": capital})
 
         if in_position:
+            if not tp1_hit:
+                tp1_ok = (row["high"] >= tp1_price) if pos_type == "LONG" else (row["low"] <= tp1_price)
+                if tp1_ok:
+                    p_qty = total_qty * partial_close_pct
+                    raw_p = tp1_price
+                    p_ex = raw_p * (1 - slippage_pct) if pos_type == "LONG" else raw_p * (1 + slippage_pct)
+                    p_gr = (p_ex - entry_price) * p_qty if pos_type == "LONG" else (entry_price - p_ex) * p_qty
+                    p_sl = abs(raw_p - p_ex) * p_qty
+                    p_fe = (entry_price + p_ex) * p_qty * fee_pct
+
+                    realized_gross += p_gr
+                    realized_slip += p_sl
+                    realized_fees += p_fe
+                    rem_qty = max(0.0, total_qty - p_qty)
+                    tp1_hit = True
+                    sl_price = entry_price
+
             exit_reason = None
-            raw_exit_price = 0.0
+            raw_exit = 0.0
             exit_price = 0.0
 
             if pos_type == "LONG":
-                if row["low"] <= liq_price:
-                    exit_reason, raw_exit_price, exit_price = "LIQUIDATION", liq_price, liq_price
+                if row["high"] >= tp2_price:
+                    exit_reason, raw_exit = "TP2", tp2_price
+                    exit_price = raw_exit * (1 - slippage_pct)
                 elif row["low"] <= sl_price:
-                    exit_reason, raw_exit_price, exit_price = "SL", sl_price, sl_price * (1 - slippage_pct)
-                elif row["high"] >= tp_price:
-                    exit_reason, raw_exit_price, exit_price = "TP", tp_price, tp_price * (1 - slippage_pct)
+                    exit_reason, raw_exit = ("BE" if tp1_hit else "SL"), sl_price
+                    exit_price = raw_exit * (1 - slippage_pct)
             else:
-                if row["high"] >= liq_price:
-                    exit_reason, raw_exit_price, exit_price = "LIQUIDATION", liq_price, liq_price
+                if row["low"] <= tp2_price:
+                    exit_reason, raw_exit = "TP2", tp2_price
+                    exit_price = raw_exit * (1 + slippage_pct)
                 elif row["high"] >= sl_price:
-                    exit_reason, raw_exit_price, exit_price = "SL", sl_price, sl_price * (1 + slippage_pct)
-                elif row["low"] <= tp_price:
-                    exit_reason, raw_exit_price, exit_price = "TP", tp_price, tp_price * (1 + slippage_pct)
+                    exit_reason, raw_exit = ("BE" if tp1_hit else "SL"), sl_price
+                    exit_price = raw_exit * (1 + slippage_pct)
 
-            if exit_reason:
-                if pos_type == "LONG":
-                    raw_gross_pnl = (raw_exit_price - raw_entry_price) * qty
-                    slippage_cost = abs(entry_price - raw_entry_price) * qty + abs(raw_exit_price - exit_price) * qty
-                    gross_pnl = (exit_price - entry_price) * qty
-                else:
-                    raw_gross_pnl = (raw_entry_price - raw_exit_price) * qty
-                    slippage_cost = abs(raw_entry_price - entry_price) * qty + abs(exit_price - raw_exit_price) * qty
-                    gross_pnl = (entry_price - exit_price) * qty
+            if exit_reason and rem_qty > 0:
+                rem_gr = (exit_price - entry_price) * rem_qty if pos_type == "LONG" else (entry_price - exit_price) * rem_qty
+                rem_sl = abs(raw_exit - exit_price) * rem_qty
+                rem_fe = (entry_price + exit_price) * rem_qty * fee_pct
 
-                trade_val = (entry_price + exit_price) * qty
-                fees = trade_val * fee_pct
-                hours_held = max(0.0, (row["timestamp"] - entry_time).total_seconds() / 3600)
-                funding_cost = (entry_price * qty) * funding_pct * int(hours_held // 8)
+                tot_gr = realized_gross + rem_gr
+                tot_sl = realized_slip + rem_sl
+                tot_fe = realized_fees + rem_fe
 
-                total_costs = fees + slippage_cost + funding_cost
-                net_pnl = gross_pnl - fees - funding_cost
-                if exit_reason == "LIQUIDATION":
-                    net_pnl = -min(capital, (entry_price * qty) / leverage)
+                hrs = max(0.0, (ts - entry_time).total_seconds() / 3600)
+                fund = (entry_price * total_qty) * funding_pct * int(hrs // 8)
+                net_pnl = tot_gr - tot_fe - fund
 
                 capital = max(0.0, capital + net_pnl)
                 in_position = False
 
-                if net_pnl < 0:
-                    consecutive_losses += 1
-                    if consecutive_losses >= 2:
-                        cooldown_candles = 8
-                        consecutive_losses = 0
-                else:
-                    consecutive_losses = 0
+                if exit_reason == "SL":
+                    daily_sl_count += 1
 
-                if daily_start_capital > 0 and (daily_start_capital - capital) / daily_start_capital >= max_daily_loss_pct:
-                    daily_locked = True
+                label = "PARTIAL+TP2" if (tp1_hit and exit_reason == "TP2") else ("PARTIAL+BE" if tp1_hit else exit_reason)
 
                 trades.append({
                     "Entry Time": entry_time,
-                    "Exit Time": row["timestamp"],
-                    "Year": row["timestamp"].year,
-                    "Type": pos_type,
+                    "Exit Time": ts,
+                    "Day": ts.strftime("%a"),
+                    "Side": pos_type,
                     "Entry": round(entry_price, 2),
                     "Exit": round(exit_price, 2),
-                    "Reason": exit_reason,
-                    "Gross PnL ($)": round(raw_gross_pnl, 2),
-                    "Fees ($)": round(fees, 2),
-                    "Slippage ($)": round(slippage_cost, 2),
-                    "Funding ($)": round(funding_cost, 2),
-                    "Total Costs ($)": round(total_costs, 2),
+                    "Outcome": label,
+                    "Fees ($)": round(tot_fe, 2),
+                    "Slippage ($)": round(tot_sl, 2),
+                    "Funding ($)": round(fund, 2),
                     "Net PnL ($)": round(net_pnl, 2),
                     "Balance ($)": round(capital, 2)
                 })
                 continue
 
-        if not in_position and not daily_locked and capital > 5:
-            sig = check_pullback_signal(row)
-            if sig == "LONG":
-                long_signals += 1
-            elif sig == "SHORT":
-                short_signals += 1
+        weekend_blocked = exclude_weekends and (ts.weekday() in [5, 6])
+        sl_blocked = daily_sl_count >= max_daily_sl
 
-            if sig in ["LONG", "SHORT"]:
-                sl_dist = sl_atr_mult * row["atr"]
-                tp_dist = sl_dist * rr_ratio
+        if weekend_blocked or sl_blocked or capital <= 5:
+            pending_side = None
+            continue
 
-                risk_amount = capital * risk_per_trade
-                raw_qty = risk_amount / sl_dist
-                max_qty = (capital * leverage) / row["close"]
+        # Check if pending breakout/breakdown level is crossed on current candle
+        if pending_side is not None and i <= pending_expire_idx:
+            crossed = False
+            raw_fill = pending_level
+
+            if pending_side == "LONG" and row["high"] >= pending_level:
+                crossed = True
+                raw_fill = max(pending_level, float(row["open"]))
+            elif pending_side == "SHORT" and row["low"] <= pending_level:
+                crossed = True
+                raw_fill = min(pending_level, float(row["open"]))
+
+            if crossed:
+                risk_amt = capital * risk_per_trade
+                raw_qty = risk_amt / sl_points
+                max_qty = (capital * leverage) / raw_fill
                 qty = min(raw_qty, max_qty)
 
                 if qty > 0:
-                    pos_type = sig
-                    raw_entry_price = row["close"]
-                    if sig == "LONG":
-                        entry_price = raw_entry_price * (1 + slippage_pct)
-                        sl_price = entry_price - sl_dist
-                        tp_price = entry_price + tp_dist
-                        liq_price = entry_price * (1 - (1 / leverage) + 0.005)
+                    pos_type = pending_side
+                    if pos_type == "LONG":
+                        entry_price = raw_fill * (1 + slippage_pct)
+                        sl_price = entry_price - sl_points
+                        tp1_price = entry_price + tp1_points
+                        tp2_price = entry_price + tp2_points
                     else:
-                        entry_price = raw_entry_price * (1 - slippage_pct)
-                        sl_price = entry_price + sl_dist
-                        tp_price = entry_price - tp_dist
-                        liq_price = entry_price * (1 + (1 / leverage) - 0.005)
+                        entry_price = raw_fill * (1 - slippage_pct)
+                        sl_price = entry_price + sl_points
+                        tp1_price = entry_price - tp1_points
+                        tp2_price = entry_price - tp2_points
 
+                    total_qty = qty
+                    rem_qty = qty
+                    tp1_hit = False
+                    realized_gross = 0.0
+                    realized_fees = abs(entry_price - raw_fill) * qty
+                    realized_slip = abs(entry_price - raw_fill) * qty
                     in_position = True
-                    entry_time = row["timestamp"]
+                    entry_time = ts
+                    pending_side = None
+                    continue
 
-    return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital, long_signals, short_signals
+        elif i > pending_expire_idx:
+            pending_side = None
 
-# --- RUN APP ---
-if st.button("🚀 Run Backtest"):
-    with st.spinner("Fetching market data from available sources & running simulation..."):
-        (df, source_info), err = fetch_historical_data(coin_choice, timeframe, days_back)
+        # Evaluate completed candles up to i-1 for pattern setup
+        trend_30m = row["trend_30m"]
+        if trend_30m in ["UP", "DOWN"]:
+            win_df = df.iloc[i - lookback_window : i]
+            res = detect_pattern_trigger_level(win_df, trend_30m, int(min_opp_candles))
+            if res is not None:
+                pending_side, pending_level = res
+                pending_expire_idx = i + 8
 
-        if df.empty or len(df) < 205:
+    return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital
+
+# --- RUN BUTTON ---
+if st.button("🚀 Run Custom ETH 30m/3m Backtest"):
+    with st.spinner("Fetching ETH 3m data & evaluating 30m trend + 3m pattern..."):
+        (df_raw, src_info), err = get_eth_3m_data(days_back)
+
+        if df_raw.empty:
             st.error(f"Data fetch error: {err}")
         else:
-            start_dt = df["timestamp"].iloc[0].strftime("%Y-%m-%d")
-            end_dt = df["timestamp"].iloc[-1].strftime("%Y-%m-%d")
-            st.success(f"Source: {source_info} | Range: {start_dt} to {end_dt} | Candles: {len(df)}")
+            df_mtf = prepare_mtf_data(df_raw, int(ema_len), days_back)
+            st.success(f"Source: {src_info} | 3m Candles: {len(df_mtf)} | {ema_len} EMA | SL: {sl_points} pts | TP1/TP2: {tp1_points}/{tp2_points} pts")
 
-            df = add_indicators(df)
-            trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
-            st.info(f"Raw Long Signals: {l_sig} | Raw Short Signals: {s_sig}")
+            trades_df, eq_df, final_cap = run_custom_eth_backtest(df_mtf)
 
             if not trades_df.empty:
-                total_trades = len(trades_df)
+                tot_t = len(trades_df)
                 wins = len(trades_df[trades_df["Net PnL ($)"] > 0])
-                win_rate = (wins / total_trades) * 100
-                net_profit = final_cap - initial_capital
+                win_rate = (wins / tot_t) * 100
+                net_pnl = final_cap - initial_capital
 
-                total_fees_paid = trades_df["Fees ($)"].sum()
-                total_slippage_paid = trades_df["Slippage ($)"].sum()
-                total_funding_paid = trades_df["Funding ($)"].sum()
-                total_all_costs = total_fees_paid + total_slippage_paid + total_funding_paid
+                tot_fees = trades_df["Fees ($)"].sum()
+                tot_slip = trades_df["Slippage ($)"].sum()
+                tot_fund = trades_df["Funding ($)"].sum()
 
                 eq_df["peak"] = eq_df["equity"].cummax()
                 eq_df["dd"] = np.where(eq_df["peak"] > 0, (eq_df["equity"] - eq_df["peak"]) / eq_df["peak"] * 100, 0)
                 max_dd = eq_df["dd"].min()
 
                 c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Final Balance", f"${final_cap:,.2f}", f"{net_profit:+,.2f}$")
-                c2.metric("Total Trades", total_trades)
+                c1.metric("Final Balance", f"${final_cap:,.2f}", f"{net_pnl:+,.2f}$")
+                c2.metric("Total Trades", tot_t)
                 c3.metric("Win Rate", f"{win_rate:.1f}%")
                 c4.metric("Max Drawdown", f"{max_dd:.2f}%")
 
-                st.subheader("💸 Fees & Execution Costs Breakdown")
-                k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Total Trading Fees", f"${total_fees_paid:,.2f}")
-                k2.metric("Total Slippage Cost", f"${total_slippage_paid:,.2f}")
-                k3.metric("Total Funding Cost", f"${total_funding_paid:,.2f}")
-                k4.metric("Total Costs Impact", f"-${total_all_costs:,.2f}")
-
-                st.subheader("📅 Year-by-Year Performance")
-                yearly = trades_df.groupby("Year").agg(
-                    Trades=("Net PnL ($)", "count"),
-                    Wins=("Net PnL ($)", lambda s: (s > 0).sum()),
-                    Net_PnL=("Net PnL ($)", "sum"),
-                    Fees=("Fees ($)", "sum"),
-                    Slippage=("Slippage ($)", "sum")
-                ).reset_index()
-                yearly["Win Rate (%)"] = (yearly["Wins"] / yearly["Trades"] * 100).round(1)
-                yearly["Net_PnL"] = yearly["Net_PnL"].round(2)
-                yearly["Fees"] = yearly["Fees"].round(2)
-                yearly["Slippage"] = yearly["Slippage"].round(2)
-                st.dataframe(yearly, use_container_width=True)
+                st.subheader("💸 Fees & Slippage Breakdown")
+                k1, k2, k3 = st.columns(3)
+                k1.metric("Total Fees", f"${tot_fees:,.2f}")
+                k2.metric("Total Slippage", f"${tot_slip:,.2f}")
+                k3.metric("Total Funding", f"${tot_fund:,.2f}")
 
                 st.subheader("Equity Curve")
                 st.line_chart(eq_df.set_index("timestamp")["equity"])
 
-                st.subheader("Trade History (with Fees & Slippage)")
+                st.subheader("Trade History")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("આ સમયગાળા દરમિયાન કોઈ ટ્રેડ મળ્યો નથી.")
+                st.warning("આ સમયગાળામાં આ ચોક્કસ pattern અને crossover નિયમો મુજબ કોઈ ટ્રેડ મળ્યો નથી. Days વધારીને તપાસો.")
