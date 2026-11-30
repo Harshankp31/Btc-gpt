@@ -4,11 +4,11 @@ import numpy as np
 import requests
 from datetime import datetime, timedelta
 
-st.set_page_config(page_title="EMA + RSI + ATR Algo Backtester", layout="wide")
-st.title("📈 Crypto Trend-Momentum Algo Backtester")
+st.set_page_config(page_title="EMA Pullback Algo Backtester", layout="wide")
+st.title("🔄 Crypto EMA Pullback Algo Backtester")
 
 # --- SIDEBAR SETTINGS ---
-st.sidebar.header("⚙️ Strategy & Risk Settings")
+st.sidebar.header("⚙️ Pullback Strategy & Risk Settings")
 coin_choice = st.sidebar.selectbox("Pair", ["BTC", "ETH", "SOL"])
 timeframe = st.sidebar.selectbox("Timeframe", ["15m", "30m", "1h", "4h"], index=2)
 days_back = st.sidebar.slider("Backtest Days", 30, 365, 180)
@@ -17,17 +17,16 @@ initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
 
-sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.5, 2.0, 0.9, 0.1)
-rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.5, 0.25)
-rsi_long_min = st.sidebar.slider("Long RSI Min (>)", 50, 70, 55, 1)
-rsi_short_max = st.sidebar.slider("Short RSI Max (<)", 30, 50, 45, 1)
+pullback_ema = st.sidebar.selectbox("Pullback Zone EMA", ["EMA 20", "EMA 50"], index=0)
+band_pct = st.sidebar.slider("Pullback Proximity Band (%)", 0.1, 2.0, 0.5, 0.1) / 100
+sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.6, 2.5, 1.2, 0.1)
+rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.0, 0.25)
 max_daily_loss_pct = 0.02
 
-# Filter toggles
+# Optional filters
 use_ema200 = st.sidebar.checkbox("EMA 200 Trend Filter", value=True)
-use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Alignment", value=True)
-use_rsi = st.sidebar.checkbox("RSI Momentum Filter", value=True)
-use_vol = st.sidebar.checkbox("Volume > 20-SMA Filter", value=True)
+use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Trend Alignment", value=True)
+use_vol = st.sidebar.checkbox("Volume > 20-SMA Confirmation", value=False)
 
 # Costs
 st.sidebar.header("💸 Execution Costs")
@@ -105,12 +104,6 @@ def add_indicators(df):
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-    delta = df["close"].diff()
-    gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-
     high_low = df["high"] - df["low"]
     high_close = (df["high"] - df["close"].shift()).abs()
     low_close = (df["low"] - df["close"].shift()).abs()
@@ -120,32 +113,33 @@ def add_indicators(df):
     df["vol_sma20"] = df["volume"].rolling(window=20).mean()
     return df
 
-def check_signal(row):
-    if pd.isna(row["atr"]) or pd.isna(row["rsi"]) or pd.isna(row["vol_sma20"]) or row["atr"] <= 0:
+def check_pullback_signal(row):
+    if pd.isna(row["atr"]) or pd.isna(row["ema20"]) or pd.isna(row["ema50"]) or row["atr"] <= 0:
         return None
 
-    long_ok = True
-    short_ok = True
+    pb_ema = row["ema20"] if pullback_ema == "EMA 20" else row["ema50"]
+    vol_ok = True if not use_vol else (not pd.isna(row["vol_sma20"]) and row["volume"] > row["vol_sma20"])
+
+    long_trend = True
+    short_trend = True
 
     if use_ema200:
-        long_ok = long_ok and (row["close"] > row["ema200"])
-        short_ok = short_ok and (row["close"] < row["ema200"])
+        long_trend = long_trend and (row["close"] > row["ema200"])
+        short_trend = short_trend and (row["close"] < row["ema200"])
 
     if use_ema20_50:
-        long_ok = long_ok and (row["ema20"] > row["ema50"])
-        short_ok = short_ok and (row["ema20"] < row["ema50"])
+        long_trend = long_trend and (row["ema20"] > row["ema50"])
+        short_trend = short_trend and (row["ema20"] < row["ema50"])
 
-    if use_rsi:
-        long_ok = long_ok and (row["rsi"] > rsi_long_min)
-        short_ok = short_ok and (row["rsi"] < rsi_short_max)
+    # Long pullback: price dips near pullback EMA and closes back above it
+    long_pb = (row["low"] <= pb_ema * (1 + band_pct)) and (row["close"] > pb_ema) and (row["close"] > row["open"])
 
-    if use_vol:
-        long_ok = long_ok and (row["volume"] > row["vol_sma20"])
-        short_ok = short_ok and (row["volume"] > row["vol_sma20"])
+    # Short pullback: price rallies near pullback EMA and closes back below it
+    short_pb = (row["high"] >= pb_ema * (1 - band_pct)) and (row["close"] < pb_ema) and (row["close"] < row["open"])
 
-    if long_ok:
+    if long_trend and long_pb and vol_ok:
         return "LONG"
-    if short_ok:
+    if short_trend and short_pb and vol_ok:
         return "SHORT"
     return None
 
@@ -260,7 +254,7 @@ def run_backtest(df):
                 continue
 
         if not in_position and not daily_locked and capital > 5:
-            sig = check_signal(row)
+            sig = check_pullback_signal(row)
             if sig == "LONG":
                 long_signals += 1
             elif sig == "SHORT":
@@ -295,18 +289,18 @@ def run_backtest(df):
     return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital, long_signals, short_signals
 
 # --- RUN APP ---
-if st.button("🚀 Run Backtest"):
-    with st.spinner("Fetching market data & running backtest..."):
+if st.button("🚀 Run Pullback Backtest"):
+    with st.spinner("Fetching market data & running pullback backtest..."):
         df, source_or_err = fetch_market_data(coin_choice, timeframe, days_back)
 
         if df.empty:
             st.error(f"Data fetch problem: {source_or_err}")
         else:
-            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio} | RSI: >{rsi_long_min}/<{rsi_short_max}")
+            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | Zone: {pullback_ema} (±{band_pct*100:.1f}%) | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio}")
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
 
-            st.info(f"Raw Long Signals: {l_sig} | Raw Short Signals: {s_sig}")
+            st.info(f"Raw Long Pullback Signals: {l_sig} | Raw Short Pullback Signals: {s_sig}")
 
             if not trades_df.empty:
                 total_trades = len(trades_df)
@@ -342,4 +336,4 @@ if st.button("🚀 Run Backtest"):
                 st.subheader("Trade History (with Fees & Slippage)")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. RSI threshold અથવા Backtest Days બદલીને ફરી પ્રયાસ કરો.")
+                st.warning("આ pullback નિયમો પર કોઈ ટ્રેડ મળ્યો નથી. Pullback Proximity Band (%) વધારીને અથવા EMA 50 પસંદ કરીને ફરી પ્રયાસ કરો.")
