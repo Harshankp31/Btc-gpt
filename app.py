@@ -16,6 +16,8 @@ days_back = st.sidebar.slider("Backtest Days", 30, 365, 180)
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
+
+sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.5, 2.0, 0.9, 0.1)
 rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.5, 0.25)
 max_daily_loss_pct = 0.02
 
@@ -263,7 +265,7 @@ def run_backtest(df):
                 short_signals += 1
 
             if sig in ["LONG", "SHORT"]:
-                sl_dist = 1.5 * row["atr"]
+                sl_dist = sl_atr_mult * row["atr"]
                 tp_dist = sl_dist * rr_ratio
 
                 risk_amount = capital * risk_per_trade
@@ -298,7 +300,7 @@ if st.button("🚀 Run Backtest"):
         if df.empty:
             st.error(f"Data fetch problem: {source_or_err}")
         else:
-            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | Active RR: 1:{rr_ratio}")
+            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio}")
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
 
