@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import requests
 from datetime import datetime, timedelta
+import time
 
 st.set_page_config(page_title="5-Year Crypto EMA Pullback Backtester", layout="wide")
 st.title("⏳ 5-Year Real Data EMA Pullback Backtester")
@@ -11,7 +12,7 @@ st.title("⏳ 5-Year Real Data EMA Pullback Backtester")
 st.sidebar.header("⚙️ 5-Year Backtest Settings")
 coin_choice = st.sidebar.selectbox("Pair", ["BTC", "ETH", "SOL"])
 timeframe = st.sidebar.selectbox("Timeframe (5-yr recommended: 1h / 4h)", ["4h", "1h", "30m", "15m"], index=0)
-days_back = st.sidebar.slider("Backtest Days (5 Years = 1825)", 180, 1825, 1825, step=15)
+days_back = st.sidebar.slider("Backtest Days (5 Years = 1825)", 90, 1825, 1825, step=15)
 
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
@@ -32,9 +33,8 @@ fee_pct = st.sidebar.number_input("Taker Fee (%)", min_value=0.0, max_value=0.5,
 slippage_pct = st.sidebar.number_input("Slippage per Side (%)", min_value=0.0, max_value=0.5, value=0.02, step=0.01) / 100
 funding_pct = 0.0001  # 0.01% per 8h
 
-# --- MULTI-CHUNK 5-YEAR FETCHER (CRYPTOCOMPARE) ---
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_5y_data(coin, interval, days):
+# --- SOURCE 1: CRYPTOCOMPARE ---
+def try_cryptocompare(coin, interval, days):
     if interval in ["15m", "30m"]:
         endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
         agg = 15 if interval == "15m" else 30
@@ -49,13 +49,13 @@ def fetch_5y_data(coin, interval, days):
     to_ts = now_ts
 
     all_frames = []
-    max_batches = 40
     batches = 0
+    max_batches = 45
 
     while to_ts > target_start_ts and batches < max_batches:
         batches += 1
         remaining_candles = max(1, (to_ts - target_start_ts) // sec_per_candle)
-        limit = int(min(2000, remaining_candles + 50))
+        limit = int(min(2000, remaining_candles + 20))
 
         params = {
             "fsym": coin,
@@ -65,14 +65,11 @@ def fetch_5y_data(coin, interval, days):
             "toTs": to_ts
         }
 
-        try:
-            r = requests.get(endpoint, params=params, timeout=20)
-            js = r.json()
-        except Exception as e:
-            return pd.DataFrame(), f"Network/API error on batch {batches}: {e}"
+        r = requests.get(endpoint, params=params, timeout=20)
+        js = r.json()
 
         if js.get("Response") != "Success":
-            return pd.DataFrame(), f"API error: {js.get('Message', 'Unknown error')}"
+            raise RuntimeError(f"CryptoCompare: {js.get('Message', 'API error')}")
 
         rows = js.get("Data", {}).get("Data", [])
         if not rows:
@@ -85,9 +82,10 @@ def fetch_5y_data(coin, interval, days):
         if earliest_time >= to_ts:
             break
         to_ts = earliest_time - sec_per_candle
+        time.sleep(0.15)
 
     if not all_frames:
-        return pd.DataFrame(), "No historical candles returned."
+        raise RuntimeError("CryptoCompare returned empty data")
 
     df = pd.concat(all_frames, ignore_index=True)
     df = df[df["time"] >= target_start_ts].copy()
@@ -99,7 +97,125 @@ def fetch_5y_data(coin, interval, days):
         df[c] = df[c].astype(float)
 
     df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    if len(df) < 205:
+        raise RuntimeError(f"CryptoCompare returned only {len(df)} candles")
+
     return df, f"CryptoCompare ({batches} batches)"
+
+# --- SOURCE 2: BINANCE PUBLIC KLINES ---
+def try_binance_klines(coin, interval, days):
+    symbol_map = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT"}
+    symbol = symbol_map.get(coin, "BTCUSDT")
+
+    endpoints = [
+        "https://api.binance.com/api/v3/klines",
+        "https://data-api.binance.vision/api/v3/klines",
+        "https://fapi.binance.com/fapi/v1/klines"
+    ]
+
+    start_ms = int((datetime.now() - timedelta(days=days)).timestamp() * 1000)
+    end_ms = int(datetime.now().timestamp() * 1000)
+
+    for base_url in endpoints:
+        all_rows = []
+        cur_start = start_ms
+        batches = 0
+        ok = True
+
+        while cur_start < end_ms and batches < 120:
+            batches += 1
+            params = {
+                "symbol": symbol,
+                "interval": interval,
+                "startTime": cur_start,
+                "endTime": end_ms,
+                "limit": 1000
+            }
+            try:
+                r = requests.get(base_url, params=params, timeout=15)
+                res = r.json()
+            except Exception:
+                ok = False
+                break
+
+            if not isinstance(res, list) or len(res) == 0:
+                ok = False
+                break
+
+            all_rows.extend(res)
+            last_open_time = int(res[-1][0])
+            next_start = last_open_time + 1
+            if next_start <= cur_start:
+                break
+            cur_start = next_start
+
+            if len(res) < 1000:
+                break
+            time.sleep(0.1)
+
+        if ok and len(all_rows) >= 205:
+            df = pd.DataFrame(all_rows, columns=[
+                "open_time", "open", "high", "low", "close", "volume",
+                "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
+            ])
+            df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
+            for c in ["open", "high", "low", "close", "volume"]:
+                df[c] = df[c].astype(float)
+            df = df[["timestamp", "open", "high", "low", "close", "volume"]]
+            df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            if len(df) >= 205:
+                host = base_url.split("/")[2]
+                return df, f"Binance ({host}, {batches} batches)"
+
+    raise RuntimeError("Binance public klines unavailable or blocked")
+
+# --- SOURCE 3: COINGECKO FALLBACK ---
+def try_coingecko(coin, days):
+    cg_ids = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
+    cg_id = cg_ids.get(coin, "bitcoin")
+    cg_days = min(days, 365)
+
+    url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
+    params = {"vs_currency": "usd", "days": cg_days}
+    r = requests.get(url, params=params, timeout=20)
+    js = r.json()
+
+    prices = js.get("prices", [])
+    vols = js.get("total_volumes", [])
+    if not prices:
+        raise RuntimeError(f"CoinGecko error: {js}")
+
+    df = pd.DataFrame(prices, columns=["ms", "close"])
+    vol_df = pd.DataFrame(vols, columns=["ms", "volume"])
+    df = pd.merge(df, vol_df, on="ms", how="left")
+    df["timestamp"] = pd.to_datetime(df["ms"], unit="ms")
+    df["open"] = df["close"].shift(1).fillna(df["close"])
+    df["high"] = df[["open", "close"]].max(axis=1) * 1.002
+    df["low"] = df[["open", "close"]].min(axis=1) * 0.998
+    df["volume"] = df["volume"].fillna(0.0)
+    df = df[["timestamp", "open", "high", "low", "close", "volume"]]
+    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+
+    if len(df) < 205:
+        raise RuntimeError(f"CoinGecko returned only {len(df)} candles")
+
+    return df, f"CoinGecko ({cg_days}d approx OHLC)"
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_historical_data(coin, interval, days):
+    errors = []
+
+    for fn in [
+        lambda: try_cryptocompare(coin, interval, days),
+        lambda: try_binance_klines(coin, interval, days),
+        lambda: try_coingecko(coin, days),
+    ]:
+        try:
+            return fn(), None
+        except Exception as e:
+            errors.append(str(e))
+
+    return (pd.DataFrame(), ""), " | ".join(errors)
 
 # --- INDICATORS ---
 def add_indicators(df):
@@ -290,12 +406,12 @@ def run_backtest(df):
     return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital, long_signals, short_signals
 
 # --- RUN APP ---
-if st.button("🚀 Run 5-Year Backtest"):
-    with st.spinner("Fetching multi-year historical candles & running simulation..."):
-        df, source_info = fetch_5y_data(coin_choice, timeframe, days_back)
+if st.button("🚀 Run Backtest"):
+    with st.spinner("Fetching market data from available sources & running simulation..."):
+        (df, source_info), err = fetch_historical_data(coin_choice, timeframe, days_back)
 
         if df.empty or len(df) < 205:
-            st.error(f"Data problem: {source_info} | Candles: {len(df)}")
+            st.error(f"Data fetch error: {err}")
         else:
             start_dt = df["timestamp"].iloc[0].strftime("%Y-%m-%d")
             end_dt = df["timestamp"].iloc[-1].strftime("%Y-%m-%d")
@@ -326,7 +442,7 @@ if st.button("🚀 Run 5-Year Backtest"):
                 c3.metric("Win Rate", f"{win_rate:.1f}%")
                 c4.metric("Max Drawdown", f"{max_dd:.2f}%")
 
-                st.subheader("💸 5-Year Fees & Execution Costs Breakdown")
+                st.subheader("💸 Fees & Execution Costs Breakdown")
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Total Trading Fees", f"${total_fees_paid:,.2f}")
                 k2.metric("Total Slippage Cost", f"${total_slippage_paid:,.2f}")
