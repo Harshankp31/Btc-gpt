@@ -19,12 +19,14 @@ leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
 
 sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.5, 2.0, 0.9, 0.1)
 rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.5, 0.25)
+rsi_long_min = st.sidebar.slider("Long RSI Min (>)", 50, 70, 55, 1)
+rsi_short_max = st.sidebar.slider("Short RSI Max (<)", 30, 50, 45, 1)
 max_daily_loss_pct = 0.02
 
 # Filter toggles
 use_ema200 = st.sidebar.checkbox("EMA 200 Trend Filter", value=True)
 use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Alignment", value=True)
-use_rsi = st.sidebar.checkbox("RSI >/< 50 Filter", value=True)
+use_rsi = st.sidebar.checkbox("RSI Momentum Filter", value=True)
 use_vol = st.sidebar.checkbox("Volume > 20-SMA Filter", value=True)
 
 # Costs
@@ -134,8 +136,8 @@ def check_signal(row):
         short_ok = short_ok and (row["ema20"] < row["ema50"])
 
     if use_rsi:
-        long_ok = long_ok and (row["rsi"] > 50)
-        short_ok = short_ok and (row["rsi"] < 50)
+        long_ok = long_ok and (row["rsi"] > rsi_long_min)
+        short_ok = short_ok and (row["rsi"] < rsi_short_max)
 
     if use_vol:
         long_ok = long_ok and (row["volume"] > row["vol_sma20"])
@@ -300,7 +302,7 @@ if st.button("🚀 Run Backtest"):
         if df.empty:
             st.error(f"Data fetch problem: {source_or_err}")
         else:
-            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio}")
+            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio} | RSI: >{rsi_long_min}/<{rsi_short_max}")
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
 
@@ -340,4 +342,4 @@ if st.button("🚀 Run Backtest"):
                 st.subheader("Trade History (with Fees & Slippage)")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. Timeframe `1h` રાખીને filters ચેક કરો.")
+                st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. RSI threshold અથવા Backtest Days બદલીને ફરી પ્રયાસ કરો.")
