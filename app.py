@@ -4,99 +4,102 @@ import numpy as np
 import requests
 from datetime import datetime, timedelta
 
-st.set_page_config(page_title="EMA Pullback Algo Backtester", layout="wide")
-st.title("🔄 Crypto EMA Pullback Algo Backtester")
+st.set_page_config(page_title="5-Year Crypto EMA Pullback Backtester", layout="wide")
+st.title("⏳ 5-Year Real Data EMA Pullback Backtester")
 
 # --- SIDEBAR SETTINGS ---
-st.sidebar.header("⚙️ Pullback Strategy & Risk Settings")
+st.sidebar.header("⚙️ 5-Year Backtest Settings")
 coin_choice = st.sidebar.selectbox("Pair", ["BTC", "ETH", "SOL"])
-timeframe = st.sidebar.selectbox("Timeframe", ["15m", "30m", "1h", "4h"], index=2)
-days_back = st.sidebar.slider("Backtest Days", 30, 365, 180)
+timeframe = st.sidebar.selectbox("Timeframe (5-yr recommended: 1h / 4h)", ["4h", "1h", "30m", "15m"], index=0)
+days_back = st.sidebar.slider("Backtest Days (5 Years = 1825)", 180, 1825, 1825, step=15)
 
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
 
 pullback_ema = st.sidebar.selectbox("Pullback Zone EMA", ["EMA 20", "EMA 50"], index=0)
-band_pct = st.sidebar.slider("Pullback Proximity Band (%)", 0.1, 2.0, 0.5, 0.1) / 100
+band_pct = st.sidebar.slider("Pullback Proximity Band (%)", 0.1, 2.5, 0.5, 0.1) / 100
 sl_atr_mult = st.sidebar.slider("Stop-Loss Size (x ATR)", 0.6, 2.5, 1.2, 0.1)
 rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.0, 0.25)
 max_daily_loss_pct = 0.02
 
-# Optional filters
 use_ema200 = st.sidebar.checkbox("EMA 200 Trend Filter", value=True)
 use_ema20_50 = st.sidebar.checkbox("EMA 20 / 50 Trend Alignment", value=True)
 use_vol = st.sidebar.checkbox("Volume > 20-SMA Confirmation", value=False)
 
-# Costs
 st.sidebar.header("💸 Execution Costs")
 fee_pct = st.sidebar.number_input("Taker Fee (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01) / 100
 slippage_pct = st.sidebar.number_input("Slippage per Side (%)", min_value=0.0, max_value=0.5, value=0.02, step=0.01) / 100
 funding_pct = 0.0001  # 0.01% per 8h
 
-# --- FETCH DATA ---
-@st.cache_data(ttl=600)
-def fetch_market_data(coin, interval, days):
-    try:
-        if interval in ["15m", "30m"]:
-            endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
-            agg = 15 if interval == "15m" else 30
-            limit = min(2000, days * 24 * (60 // agg))
-        else:
-            endpoint = "https://min-api.cryptocompare.com/data/v2/histohour"
-            agg = 1 if interval == "1h" else 4
-            limit = min(2000, (days * 24) // agg)
+# --- MULTI-CHUNK 5-YEAR FETCHER (CRYPTOCOMPARE) ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_5y_data(coin, interval, days):
+    if interval in ["15m", "30m"]:
+        endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
+        agg = 15 if interval == "15m" else 30
+        sec_per_candle = agg * 60
+    else:
+        endpoint = "https://min-api.cryptocompare.com/data/v2/histohour"
+        agg = 1 if interval == "1h" else 4
+        sec_per_candle = agg * 3600
+
+    now_ts = int(datetime.now().timestamp())
+    target_start_ts = int((datetime.now() - timedelta(days=days)).timestamp())
+    to_ts = now_ts
+
+    all_frames = []
+    max_batches = 40
+    batches = 0
+
+    while to_ts > target_start_ts and batches < max_batches:
+        batches += 1
+        remaining_candles = max(1, (to_ts - target_start_ts) // sec_per_candle)
+        limit = int(min(2000, remaining_candles + 50))
 
         params = {
             "fsym": coin,
             "tsym": "USD",
             "limit": limit,
-            "aggregate": agg
+            "aggregate": agg,
+            "toTs": to_ts
         }
-        r = requests.get(endpoint, params=params, timeout=15)
-        data = r.json()
 
-        if data.get("Response") == "Success" and data.get("Data", {}).get("Data"):
-            rows = data["Data"]["Data"]
-            df = pd.DataFrame(rows)
-            df["timestamp"] = pd.to_datetime(df["time"], unit="s")
-            df["volume"] = df["volumeto"]
-            df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
-            for c in ["open", "high", "low", "close", "volume"]:
-                df[c] = df[c].astype(float)
-            df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            if len(df) >= 205:
-                return df, "CryptoCompare"
-    except Exception:
-        pass
+        try:
+            r = requests.get(endpoint, params=params, timeout=20)
+            js = r.json()
+        except Exception as e:
+            return pd.DataFrame(), f"Network/API error on batch {batches}: {e}"
 
-    cg_ids = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
-    cg_id = cg_ids.get(coin, "bitcoin")
-    try:
-        cg_days = min(days, 90)
-        url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
-        params = {"vs_currency": "usd", "days": cg_days}
-        r = requests.get(url, params=params, timeout=15)
-        js = r.json()
-        prices = js.get("prices", [])
-        vols = js.get("total_volumes", [])
-        if prices:
-            df = pd.DataFrame(prices, columns=["ms", "close"])
-            vol_df = pd.DataFrame(vols, columns=["ms", "volume"])
-            df = pd.merge(df, vol_df, on="ms", how="left")
-            df["timestamp"] = pd.to_datetime(df["ms"], unit="ms")
-            df["open"] = df["close"].shift(1).fillna(df["close"])
-            df["high"] = df[["open", "close"]].max(axis=1) * 1.002
-            df["low"] = df[["open", "close"]].min(axis=1) * 0.998
-            df["volume"] = df["volume"].fillna(0.0)
-            df = df[["timestamp", "open", "high", "low", "close", "volume"]]
-            df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-            if len(df) >= 205:
-                return df, "CoinGecko (approx OHLC)"
-    except Exception as e:
-        return pd.DataFrame(), f"All data sources failed: {e}"
+        if js.get("Response") != "Success":
+            return pd.DataFrame(), f"API error: {js.get('Message', 'Unknown error')}"
 
-    return pd.DataFrame(), "Insufficient candles returned from APIs."
+        rows = js.get("Data", {}).get("Data", [])
+        if not rows:
+            break
+
+        batch_df = pd.DataFrame(rows)
+        all_frames.append(batch_df)
+
+        earliest_time = int(batch_df["time"].min())
+        if earliest_time >= to_ts:
+            break
+        to_ts = earliest_time - sec_per_candle
+
+    if not all_frames:
+        return pd.DataFrame(), "No historical candles returned."
+
+    df = pd.concat(all_frames, ignore_index=True)
+    df = df[df["time"] >= target_start_ts].copy()
+    df["timestamp"] = pd.to_datetime(df["time"], unit="s")
+    df["volume"] = df["volumeto"]
+    df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+
+    df = df[df["close"] > 0].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    return df, f"CryptoCompare ({batches} batches)"
 
 # --- INDICATORS ---
 def add_indicators(df):
@@ -131,10 +134,7 @@ def check_pullback_signal(row):
         long_trend = long_trend and (row["ema20"] > row["ema50"])
         short_trend = short_trend and (row["ema20"] < row["ema50"])
 
-    # Long pullback: price dips near pullback EMA and closes back above it
     long_pb = (row["low"] <= pb_ema * (1 + band_pct)) and (row["close"] > pb_ema) and (row["close"] > row["open"])
-
-    # Short pullback: price rallies near pullback EMA and closes back below it
     short_pb = (row["high"] >= pb_ema * (1 - band_pct)) and (row["close"] < pb_ema) and (row["close"] < row["open"])
 
     if long_trend and long_pb and vol_ok:
@@ -239,6 +239,7 @@ def run_backtest(df):
                 trades.append({
                     "Entry Time": entry_time,
                     "Exit Time": row["timestamp"],
+                    "Year": row["timestamp"].year,
                     "Type": pos_type,
                     "Entry": round(entry_price, 2),
                     "Exit": round(exit_price, 2),
@@ -289,18 +290,20 @@ def run_backtest(df):
     return pd.DataFrame(trades), pd.DataFrame(equity_curve), capital, long_signals, short_signals
 
 # --- RUN APP ---
-if st.button("🚀 Run Pullback Backtest"):
-    with st.spinner("Fetching market data & running pullback backtest..."):
-        df, source_or_err = fetch_market_data(coin_choice, timeframe, days_back)
+if st.button("🚀 Run 5-Year Backtest"):
+    with st.spinner("Fetching multi-year historical candles & running simulation..."):
+        df, source_info = fetch_5y_data(coin_choice, timeframe, days_back)
 
-        if df.empty:
-            st.error(f"Data fetch problem: {source_or_err}")
+        if df.empty or len(df) < 205:
+            st.error(f"Data problem: {source_info} | Candles: {len(df)}")
         else:
-            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | Zone: {pullback_ema} (±{band_pct*100:.1f}%) | SL: {sl_atr_mult}x ATR | RR: 1:{rr_ratio}")
+            start_dt = df["timestamp"].iloc[0].strftime("%Y-%m-%d")
+            end_dt = df["timestamp"].iloc[-1].strftime("%Y-%m-%d")
+            st.success(f"Source: {source_info} | Range: {start_dt} to {end_dt} | Candles: {len(df)}")
+
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
-
-            st.info(f"Raw Long Pullback Signals: {l_sig} | Raw Short Pullback Signals: {s_sig}")
+            st.info(f"Raw Long Signals: {l_sig} | Raw Short Signals: {s_sig}")
 
             if not trades_df.empty:
                 total_trades = len(trades_df)
@@ -323,12 +326,26 @@ if st.button("🚀 Run Pullback Backtest"):
                 c3.metric("Win Rate", f"{win_rate:.1f}%")
                 c4.metric("Max Drawdown", f"{max_dd:.2f}%")
 
-                st.subheader("💸 Fees & Execution Costs Breakdown")
+                st.subheader("💸 5-Year Fees & Execution Costs Breakdown")
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Total Trading Fees", f"${total_fees_paid:,.2f}")
                 k2.metric("Total Slippage Cost", f"${total_slippage_paid:,.2f}")
                 k3.metric("Total Funding Cost", f"${total_funding_paid:,.2f}")
                 k4.metric("Total Costs Impact", f"-${total_all_costs:,.2f}")
+
+                st.subheader("📅 Year-by-Year Performance")
+                yearly = trades_df.groupby("Year").agg(
+                    Trades=("Net PnL ($)", "count"),
+                    Wins=("Net PnL ($)", lambda s: (s > 0).sum()),
+                    Net_PnL=("Net PnL ($)", "sum"),
+                    Fees=("Fees ($)", "sum"),
+                    Slippage=("Slippage ($)", "sum")
+                ).reset_index()
+                yearly["Win Rate (%)"] = (yearly["Wins"] / yearly["Trades"] * 100).round(1)
+                yearly["Net_PnL"] = yearly["Net_PnL"].round(2)
+                yearly["Fees"] = yearly["Fees"].round(2)
+                yearly["Slippage"] = yearly["Slippage"].round(2)
+                st.dataframe(yearly, use_container_width=True)
 
                 st.subheader("Equity Curve")
                 st.line_chart(eq_df.set_index("timestamp")["equity"])
@@ -336,4 +353,4 @@ if st.button("🚀 Run Pullback Backtest"):
                 st.subheader("Trade History (with Fees & Slippage)")
                 st.dataframe(trades_df, use_container_width=True)
             else:
-                st.warning("આ pullback નિયમો પર કોઈ ટ્રેડ મળ્યો નથી. Pullback Proximity Band (%) વધારીને અથવા EMA 50 પસંદ કરીને ફરી પ્રયાસ કરો.")
+                st.warning("આ સમયગાળા દરમિયાન કોઈ ટ્રેડ મળ્યો નથી.")
