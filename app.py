@@ -16,6 +16,7 @@ days_back = st.sidebar.slider("Backtest Days", 30, 365, 180)
 initial_capital = st.sidebar.number_input("Initial Capital ($)", value=1000.0)
 risk_per_trade = st.sidebar.slider("Risk per Trade (%)", 0.5, 2.0, 1.0, 0.1) / 100
 leverage = st.sidebar.slider("Max Leverage (x)", 1, 5, 2)
+rr_ratio = st.sidebar.slider("Risk-to-Reward Ratio (1 : RR)", 1.5, 4.0, 2.5, 0.25)
 max_daily_loss_pct = 0.02
 
 # Filter toggles
@@ -25,14 +26,14 @@ use_rsi = st.sidebar.checkbox("RSI >/< 50 Filter", value=True)
 use_vol = st.sidebar.checkbox("Volume > 20-SMA Filter", value=True)
 
 # Costs
-fee_pct = 0.0005      # 0.05%
-slippage_pct = 0.0002 # 0.02%
+st.sidebar.header("💸 Execution Costs")
+fee_pct = st.sidebar.number_input("Taker Fee (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01) / 100
+slippage_pct = st.sidebar.number_input("Slippage per Side (%)", min_value=0.0, max_value=0.5, value=0.02, step=0.01) / 100
 funding_pct = 0.0001  # 0.01% per 8h
 
-# --- FETCH DATA (CRYPTOCOMPARE PRIMARY + COINGECKO FALLBACK) ---
+# --- FETCH DATA ---
 @st.cache_data(ttl=600)
 def fetch_market_data(coin, interval, days):
-    # 1. Try CryptoCompare histohour / histominute
     try:
         if interval in ["15m", "30m"]:
             endpoint = "https://min-api.cryptocompare.com/data/v2/histominute"
@@ -66,7 +67,6 @@ def fetch_market_data(coin, interval, days):
     except Exception:
         pass
 
-    # 2. Fallback: CoinGecko market_chart (hourly/daily approximations)
     cg_ids = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
     cg_id = cg_ids.get(coin, "bitcoin")
     try:
@@ -150,6 +150,7 @@ def run_backtest(df):
     capital = initial_capital
     in_position = False
     pos_type = None
+    raw_entry_price = 0.0
     entry_price = 0.0
     sl_price = 0.0
     tp_price = 0.0
@@ -185,30 +186,40 @@ def run_backtest(df):
 
         if in_position:
             exit_reason = None
+            raw_exit_price = 0.0
             exit_price = 0.0
 
             if pos_type == "LONG":
                 if row["low"] <= liq_price:
-                    exit_reason, exit_price = "LIQUIDATION", liq_price
+                    exit_reason, raw_exit_price, exit_price = "LIQUIDATION", liq_price, liq_price
                 elif row["low"] <= sl_price:
-                    exit_reason, exit_price = "SL", sl_price * (1 - slippage_pct)
+                    exit_reason, raw_exit_price, exit_price = "SL", sl_price, sl_price * (1 - slippage_pct)
                 elif row["high"] >= tp_price:
-                    exit_reason, exit_price = "TP", tp_price * (1 - slippage_pct)
+                    exit_reason, raw_exit_price, exit_price = "TP", tp_price, tp_price * (1 - slippage_pct)
             else:
                 if row["high"] >= liq_price:
-                    exit_reason, exit_price = "LIQUIDATION", liq_price
+                    exit_reason, raw_exit_price, exit_price = "LIQUIDATION", liq_price, liq_price
                 elif row["high"] >= sl_price:
-                    exit_reason, exit_price = "SL", sl_price * (1 + slippage_pct)
+                    exit_reason, raw_exit_price, exit_price = "SL", sl_price, sl_price * (1 + slippage_pct)
                 elif row["low"] <= tp_price:
-                    exit_reason, exit_price = "TP", tp_price * (1 + slippage_pct)
+                    exit_reason, raw_exit_price, exit_price = "TP", tp_price, tp_price * (1 + slippage_pct)
 
             if exit_reason:
-                gross_pnl = (exit_price - entry_price) * qty if pos_type == "LONG" else (entry_price - exit_price) * qty
+                if pos_type == "LONG":
+                    raw_gross_pnl = (raw_exit_price - raw_entry_price) * qty
+                    slippage_cost = abs(entry_price - raw_entry_price) * qty + abs(raw_exit_price - exit_price) * qty
+                    gross_pnl = (exit_price - entry_price) * qty
+                else:
+                    raw_gross_pnl = (raw_entry_price - raw_exit_price) * qty
+                    slippage_cost = abs(raw_entry_price - entry_price) * qty + abs(exit_price - raw_exit_price) * qty
+                    gross_pnl = (entry_price - exit_price) * qty
+
                 trade_val = (entry_price + exit_price) * qty
                 fees = trade_val * fee_pct
                 hours_held = max(0.0, (row["timestamp"] - entry_time).total_seconds() / 3600)
                 funding_cost = (entry_price * qty) * funding_pct * int(hours_held // 8)
 
+                total_costs = fees + slippage_cost + funding_cost
                 net_pnl = gross_pnl - fees - funding_cost
                 if exit_reason == "LIQUIDATION":
                     net_pnl = -min(capital, (entry_price * qty) / leverage)
@@ -234,6 +245,11 @@ def run_backtest(df):
                     "Entry": round(entry_price, 2),
                     "Exit": round(exit_price, 2),
                     "Reason": exit_reason,
+                    "Gross PnL ($)": round(raw_gross_pnl, 2),
+                    "Fees ($)": round(fees, 2),
+                    "Slippage ($)": round(slippage_cost, 2),
+                    "Funding ($)": round(funding_cost, 2),
+                    "Total Costs ($)": round(total_costs, 2),
                     "Net PnL ($)": round(net_pnl, 2),
                     "Balance ($)": round(capital, 2)
                 })
@@ -248,7 +264,7 @@ def run_backtest(df):
 
             if sig in ["LONG", "SHORT"]:
                 sl_dist = 1.5 * row["atr"]
-                tp_dist = 3.0 * row["atr"]
+                tp_dist = sl_dist * rr_ratio
 
                 risk_amount = capital * risk_per_trade
                 raw_qty = risk_amount / sl_dist
@@ -257,13 +273,14 @@ def run_backtest(df):
 
                 if qty > 0:
                     pos_type = sig
+                    raw_entry_price = row["close"]
                     if sig == "LONG":
-                        entry_price = row["close"] * (1 + slippage_pct)
+                        entry_price = raw_entry_price * (1 + slippage_pct)
                         sl_price = entry_price - sl_dist
                         tp_price = entry_price + tp_dist
                         liq_price = entry_price * (1 - (1 / leverage) + 0.005)
                     else:
-                        entry_price = row["close"] * (1 - slippage_pct)
+                        entry_price = raw_entry_price * (1 - slippage_pct)
                         sl_price = entry_price + sl_dist
                         tp_price = entry_price - tp_dist
                         liq_price = entry_price * (1 + (1 / leverage) - 0.005)
@@ -281,7 +298,7 @@ if st.button("🚀 Run Backtest"):
         if df.empty:
             st.error(f"Data fetch problem: {source_or_err}")
         else:
-            st.success(f"Data Source: {source_or_err} | Candles: {len(df)}")
+            st.success(f"Data Source: {source_or_err} | Candles: {len(df)} | Active RR: 1:{rr_ratio}")
             df = add_indicators(df)
             trades_df, eq_df, final_cap, l_sig, s_sig = run_backtest(df)
 
@@ -293,6 +310,11 @@ if st.button("🚀 Run Backtest"):
                 win_rate = (wins / total_trades) * 100
                 net_profit = final_cap - initial_capital
 
+                total_fees_paid = trades_df["Fees ($)"].sum()
+                total_slippage_paid = trades_df["Slippage ($)"].sum()
+                total_funding_paid = trades_df["Funding ($)"].sum()
+                total_all_costs = total_fees_paid + total_slippage_paid + total_funding_paid
+
                 eq_df["peak"] = eq_df["equity"].cummax()
                 eq_df["dd"] = np.where(eq_df["peak"] > 0, (eq_df["equity"] - eq_df["peak"]) / eq_df["peak"] * 100, 0)
                 max_dd = eq_df["dd"].min()
@@ -303,10 +325,17 @@ if st.button("🚀 Run Backtest"):
                 c3.metric("Win Rate", f"{win_rate:.1f}%")
                 c4.metric("Max Drawdown", f"{max_dd:.2f}%")
 
+                st.subheader("💸 Fees & Execution Costs Breakdown")
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Total Trading Fees", f"${total_fees_paid:,.2f}")
+                k2.metric("Total Slippage Cost", f"${total_slippage_paid:,.2f}")
+                k3.metric("Total Funding Cost", f"${total_funding_paid:,.2f}")
+                k4.metric("Total Costs Impact", f"-${total_all_costs:,.2f}")
+
                 st.subheader("Equity Curve")
                 st.line_chart(eq_df.set_index("timestamp")["equity"])
 
-                st.subheader("Trade History")
+                st.subheader("Trade History (with Fees & Slippage)")
                 st.dataframe(trades_df, use_container_width=True)
             else:
                 st.warning("કોઈ ટ્રેડ પૂરો થયો નથી. Timeframe `1h` રાખીને filters ચેક કરો.")
