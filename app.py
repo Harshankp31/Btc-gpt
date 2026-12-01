@@ -66,39 +66,47 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5) -> pd.DataFrame:
     """
     SMC features calculate kare che:
     - Swing High / Swing Low
-    - BOS (Break of Structure) & CHoCH (Change of Character)
+    - BOS (Break of Structure)
+    - Bullish / Bearish Order Block (OB) zone after BOS
     - Bullish / Bearish FVG (3-candle imbalance)
-    - Liquidity Sweep (wick sweep above swing high / below swing low)
+    - Liquidity Sweep
     - Range Equilibrium (0.5 Fib level)
     """
     out = df.copy()
 
-    # Swing points (left & right window)
     win = swing_lookback * 2 + 1
     out["swing_high"] = out["high"].rolling(win, center=True).max()
     out["swing_low"] = out["low"].rolling(win, center=True).min()
 
-    # Last confirmed swing high / low up to previous bar
     out["last_swing_high"] = out["swing_high"].ffill().shift(1)
     out["last_swing_low"] = out["swing_low"].ffill().shift(1)
 
-    # Trend bias using 200 EMA + structure
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    # BOS & CHoCH signals
+    # BOS signals
     out["bull_bos"] = (out["close"] > out["last_swing_high"]) & (out["close"].shift(1) <= out["last_swing_high"])
     out["bear_bos"] = (out["close"] < out["last_swing_low"]) & (out["close"].shift(1) >= out["last_swing_low"])
 
-    # Liquidity sweep: wick breaks level, candle closes back inside
+    # Liquidity sweep
     out["bull_sweep"] = (out["low"] < out["last_swing_low"]) & (out["close"] > out["last_swing_low"])
     out["bear_sweep"] = (out["high"] > out["last_swing_high"]) & (out["close"] < out["last_swing_high"])
 
+    # Order Block (OB) zones: previous candle range when BOS happens
+    out["bull_ob_top"] = np.where(out["bull_bos"], out["high"].shift(1), np.nan)
+    out["bull_ob_bot"] = np.where(out["bull_bos"], out["low"].shift(1), np.nan)
+
+    out["bear_ob_top"] = np.where(out["bear_bos"], out["high"].shift(1), np.nan)
+    out["bear_ob_bot"] = np.where(out["bear_bos"], out["low"].shift(1), np.nan)
+
+    out["bull_ob_top"] = pd.Series(out["bull_ob_top"]).ffill()
+    out["bull_ob_bot"] = pd.Series(out["bull_ob_bot"]).ffill()
+    out["bear_ob_top"] = pd.Series(out["bear_ob_top"]).ffill()
+    out["bear_ob_bot"] = pd.Series(out["bear_ob_bot"]).ffill()
+
     # 3-candle Fair Value Gap (FVG)
-    # Bullish FVG: candle[i-2].high < candle[i].low
     out["bull_fvg_top"] = np.where(out["high"].shift(2) < out["low"], out["low"], np.nan)
     out["bull_fvg_bot"] = np.where(out["high"].shift(2) < out["low"], out["high"].shift(2), np.nan)
 
-    # Bearish FVG: candle[i-2].low > candle[i].high
     out["bear_fvg_top"] = np.where(out["low"].shift(2) > out["high"], out["low"].shift(2), np.nan)
     out["bear_fvg_bot"] = np.where(out["low"].shift(2) > out["high"], out["high"], np.nan)
 
@@ -107,7 +115,7 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5) -> pd.DataFrame:
     out["bear_fvg_top"] = pd.Series(out["bear_fvg_top"]).ffill()
     out["bear_fvg_bot"] = pd.Series(out["bear_fvg_bot"]).ffill()
 
-    # Range & 0.5 Equilibrium (Discount < 0.5 < Premium)
+    # Range & 0.5 Equilibrium
     range_high = out["high"].rolling(40).max()
     range_low = out["low"].rolling(40).min()
     out["eq_05"] = range_low + 0.5 * (range_high - range_low)
@@ -123,34 +131,26 @@ def run_smc_backtest(
     slippage_points: float = 10.0, # slippage in BTC points
     max_daily_sl: int = 4,         # daily stop-loss cap
     skip_weekends: bool = True,
+    require_ob: bool = True,       # OB confirmation flag
 ) -> tuple[pd.DataFrame, dict]:
     """
-    SMC setup backtest kare che:
-    Long condition:
-      - Close > EMA 200
-      - Bullish FVG exist + price discount zone ma (close <= eq_05)
-      - Bullish sweep athva bull_bos recent ma thayu hoy
-    Short condition:
-      - Close < EMA 200
-      - Bearish FVG exist + price premium zone ma (close >= eq_05)
-      - Bearish sweep athva bear_bos recent ma thayu hoy
+    SMC + Order Block confirmation backtest.
     """
     data = add_smc_features(df)
     trades = []
 
-    in_position = None  # dict with side, entry, sl, tp, entry_time
+    in_position = None
     daily_sl_count = {}
 
     for i in range(50, len(data)):
         row = data.iloc[i]
         ts = row["timestamp"]
         day_key = ts.strftime("%Y-%m-%d")
-        is_weekend = ts.weekday() >= 5  # Saturday=5, Sunday=6
+        is_weekend = ts.weekday() >= 5
 
         if skip_weekends and is_weekend:
             continue
 
-        # Manage open position first
         if in_position is not None:
             side = in_position["side"]
             sl = in_position["sl"]
@@ -198,7 +198,6 @@ def run_smc_backtest(
                 in_position = None
             continue
 
-        # Check daily SL cap before opening new trade
         if daily_sl_count.get(day_key, 0) >= max_daily_sl:
             continue
 
@@ -206,7 +205,25 @@ def run_smc_backtest(
         has_bull_trigger = bool(recent_win["bull_sweep"].any() or recent_win["bull_bos"].any())
         has_bear_trigger = bool(recent_win["bear_sweep"].any() or recent_win["bear_bos"].any())
 
-        # LONG SMC setup
+        # Bullish OB retest check
+        in_bull_ob = (
+            pd.notna(row["bull_ob_bot"])
+            and pd.notna(row["bull_ob_top"])
+            and (row["low"] <= row["bull_ob_top"])
+            and (row["close"] >= row["bull_ob_bot"])
+        )
+        bull_ob_ok = in_bull_ob if require_ob else True
+
+        # Bearish OB retest check
+        in_bear_ob = (
+            pd.notna(row["bear_ob_bot"])
+            and pd.notna(row["bear_ob_top"])
+            and (row["high"] >= row["bear_ob_bot"])
+            and (row["close"] <= row["bear_ob_top"])
+        )
+        bear_ob_ok = in_bear_ob if require_ob else True
+
+        # LONG SMC + OB setup
         in_bull_fvg = (
             pd.notna(row["bull_fvg_bot"])
             and pd.notna(row["bull_fvg_top"])
@@ -219,6 +236,7 @@ def run_smc_backtest(
             and row["close"] <= row["eq_05"]
             and in_bull_fvg
             and has_bull_trigger
+            and bull_ob_ok
         ):
             entry_price = row["close"] + slippage_points
             sl_price = entry_price - sl_points
@@ -231,7 +249,7 @@ def run_smc_backtest(
                 "entry_time": ts,
             }
 
-        # SHORT SMC setup
+        # SHORT SMC + OB setup
         elif (
             row["close"] < row["ema_200"]
             and pd.notna(row["eq_05"])
@@ -243,7 +261,7 @@ def run_smc_backtest(
                 and (row["high"] >= row["bear_fvg_bot"])
                 and (row["close"] <= row["bear_fvg_top"])
             )
-            if in_bear_fvg and has_bear_trigger:
+            if in_bear_fvg and has_bear_trigger and bear_ob_ok:
                 entry_price = row["close"] - slippage_points
                 sl_price = entry_price + sl_points
                 tp_price = entry_price - (sl_points * rr_ratio)
@@ -269,7 +287,6 @@ def run_smc_backtest(
     trades_df["peak_pnl"] = trades_df["cum_pnl_pts"].cummax()
     trades_df["drawdown_pts"] = trades_df["cum_pnl_pts"] - trades_df["peak_pnl"]
 
-    # Consecutive losing streak
     streak = 0
     max_streak = 0
     for out_val in trades_df["outcome"]:
@@ -291,8 +308,8 @@ def run_smc_backtest(
 
 
 if __name__ == "__main__":
-    df_btc = fetch_btc_ohlcv(days=90, interval="15m")
-    t_df, stats = run_smc_backtest(df_btc)
-    print("SMC Backtest Summary:", stats)
+    df_btc = fetch_btc_ohlcv(days=120, interval="15m")
+    t_df, stats = run_smc_backtest(df_btc, require_ob=True)
+    print("SMC + OB Backtest Summary:", stats)
     if not t_df.empty:
         print(t_df.tail(10).to_string(index=False))
