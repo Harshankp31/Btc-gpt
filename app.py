@@ -1,4 +1,3 @@
-
 import numpy as np
 import pandas as pd
 import requests
@@ -78,7 +77,6 @@ def fetch_from_bybit(interval: str, total_needed: int) -> pd.DataFrame:
         if not rows:
             break
 
-        # Bybit returns newest first
         rows_sorted = list(reversed(rows))
         batch = [
             {
@@ -104,7 +102,7 @@ def fetch_from_bybit(interval: str, total_needed: int) -> pd.DataFrame:
 def fetch_btc_ohlcv(days: int = 120, interval: str = "15m") -> tuple[pd.DataFrame, str]:
     interval_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
     mins = interval_minutes.get(interval, 15)
-    total_needed = max(250, int((days * 24 * 60) / mins))
+    total_needed = max(300, int((days * 24 * 60) / mins))
 
     errors = []
     for label, fn in [
@@ -122,7 +120,7 @@ def fetch_btc_ohlcv(days: int = 120, interval: str = "15m") -> tuple[pd.DataFram
     raise RuntimeError("All data sources failed -> " + " | ".join(errors))
 
 
-def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5) -> pd.DataFrame:
+def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3) -> pd.DataFrame:
     out = df.copy()
     win = swing_lookback * 2 + 1
     out["swing_high"] = out["high"].rolling(win, center=True).max()
@@ -132,52 +130,76 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5) -> pd.DataFrame:
     out["last_swing_low"] = out["swing_low"].ffill().shift(1)
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
+    # BOS & Liquidity Sweep
     out["bull_bos"] = (out["close"] > out["last_swing_high"]) & (out["close"].shift(1) <= out["last_swing_high"])
     out["bear_bos"] = (out["close"] < out["last_swing_low"]) & (out["close"].shift(1) >= out["last_swing_low"])
 
     out["bull_sweep"] = (out["low"] < out["last_swing_low"]) & (out["close"] > out["last_swing_low"])
     out["bear_sweep"] = (out["high"] > out["last_swing_high"]) & (out["close"] < out["last_swing_high"])
 
-    out["bull_ob_top"] = pd.Series(np.where(out["bull_bos"], out["high"].shift(1), np.nan), index=out.index).ffill()
-    out["bull_ob_bot"] = pd.Series(np.where(out["bull_bos"], out["low"].shift(1), np.nan), index=out.index).ffill()
-    out["bear_ob_top"] = pd.Series(np.where(out["bear_bos"], out["high"].shift(1), np.nan), index=out.index).ffill()
-    out["bear_ob_bot"] = pd.Series(np.where(out["bear_bos"], out["low"].shift(1), np.nan), index=out.index).ffill()
+    # Order Block zones (limit ffill to 25 bars so stale zones don't block trades)
+    raw_bull_ob_top = np.where(out["bull_bos"], out["high"].shift(1), np.nan)
+    raw_bull_ob_bot = np.where(out["bull_bos"], out["low"].shift(1), np.nan)
+    raw_bear_ob_top = np.where(out["bear_bos"], out["high"].shift(1), np.nan)
+    raw_bear_ob_bot = np.where(out["bear_bos"], out["low"].shift(1), np.nan)
 
-    out["bull_fvg_top"] = pd.Series(
-        np.where(out["high"].shift(2) < out["low"], out["low"], np.nan), index=out.index
-    ).ffill()
-    out["bull_fvg_bot"] = pd.Series(
-        np.where(out["high"].shift(2) < out["low"], out["high"].shift(2), np.nan), index=out.index
-    ).ffill()
-    out["bear_fvg_top"] = pd.Series(
-        np.where(out["low"].shift(2) > out["high"], out["low"].shift(2), np.nan), index=out.index
-    ).ffill()
-    out["bear_fvg_bot"] = pd.Series(
-        np.where(out["low"].shift(2) > out["high"], out["high"], np.nan), index=out.index
-    ).ffill()
+    out["bull_ob_top"] = pd.Series(raw_bull_ob_top, index=out.index).ffill(limit=25)
+    out["bull_ob_bot"] = pd.Series(raw_bull_ob_bot, index=out.index).ffill(limit=25)
+    out["bear_ob_top"] = pd.Series(raw_bear_ob_top, index=out.index).ffill(limit=25)
+    out["bear_ob_bot"] = pd.Series(raw_bear_ob_bot, index=out.index).ffill(limit=25)
 
-    range_high = out["high"].rolling(40).max()
-    range_low = out["low"].rolling(40).min()
+    # 3-candle FVG zones (limit ffill to 25 bars)
+    raw_bull_fvg_top = np.where(out["high"].shift(2) < out["low"], out["low"], np.nan)
+    raw_bull_fvg_bot = np.where(out["high"].shift(2) < out["low"], out["high"].shift(2), np.nan)
+    raw_bear_fvg_top = np.where(out["low"].shift(2) > out["high"], out["low"].shift(2), np.nan)
+    raw_bear_fvg_bot = np.where(out["low"].shift(2) > out["high"], out["high"], np.nan)
+
+    out["bull_fvg_top"] = pd.Series(raw_bull_fvg_top, index=out.index).ffill(limit=25)
+    out["bull_fvg_bot"] = pd.Series(raw_bull_fvg_bot, index=out.index).ffill(limit=25)
+    out["bear_fvg_top"] = pd.Series(raw_bear_fvg_top, index=out.index).ffill(limit=25)
+    out["bear_fvg_bot"] = pd.Series(raw_bear_fvg_bot, index=out.index).ffill(limit=25)
+
+    # 0.5 Equilibrium
+    range_high = out["high"].rolling(30).max()
+    range_low = out["low"].rolling(30).min()
     out["eq_05"] = range_low + 0.5 * (range_high - range_low)
     return out
 
 
+def _zone_touched(low: float, high: float, bot: float, top: float) -> bool:
+    if pd.isna(bot) or pd.isna(top):
+        return False
+    low_z, high_z = min(bot, top), max(bot, top)
+    return (high >= low_z) and (low <= high_z)
+
+
 def run_smc_backtest(
     df: pd.DataFrame,
-    rr_ratio: float = 2.5,
-    sl_points: float = 400.0,
+    rr_ratio: float = 2.0,
+    sl_points: float = 300.0,
     fee_rate: float = 0.0005,
     slippage_points: float = 10.0,
     max_daily_sl: int = 4,
     skip_weekends: bool = True,
-    require_ob: bool = True,
-) -> tuple[pd.DataFrame, dict]:
+    use_ema200: bool = False,
+    use_eq05: bool = False,
+    use_fvg: bool = True,
+    use_ob: bool = True,
+    require_bos_or_sweep: bool = True,
+) -> tuple[pd.DataFrame, dict, dict]:
     data = add_smc_features(df)
     trades = []
     in_position = None
     daily_sl_count: dict[str, int] = {}
 
-    for i in range(50, len(data)):
+    debug_counts = {
+        "bull_bos": int(data["bull_bos"].sum()),
+        "bear_bos": int(data["bear_bos"].sum()),
+        "bull_sweep": int(data["bull_sweep"].sum()),
+        "bear_sweep": int(data["bear_sweep"].sum()),
+    }
+
+    for i in range(40, len(data)):
         row = data.iloc[i]
         ts = row["timestamp"]
         day_key = ts.strftime("%Y-%m-%d")
@@ -236,47 +258,28 @@ def run_smc_backtest(
         if daily_sl_count.get(day_key, 0) >= max_daily_sl:
             continue
 
-        recent_win = data.iloc[max(0, i - 5) : i + 1]
-        has_bull_trigger = bool(recent_win["bull_sweep"].any() or recent_win["bull_bos"].any())
-        has_bear_trigger = bool(recent_win["bear_sweep"].any() or recent_win["bear_bos"].any())
+        recent_win = data.iloc[max(0, i - 10) : i + 1]
+        bull_struct_ok = bool(recent_win["bull_sweep"].any() or recent_win["bull_bos"].any()) if require_bos_or_sweep else True
+        bear_struct_ok = bool(recent_win["bear_sweep"].any() or recent_win["bear_bos"].any()) if require_bos_or_sweep else True
 
-        in_bull_ob = (
-            pd.notna(row["bull_ob_bot"])
-            and pd.notna(row["bull_ob_top"])
-            and (row["low"] <= row["bull_ob_top"])
-            and (row["close"] >= row["bull_ob_bot"])
-        )
-        in_bear_ob = (
-            pd.notna(row["bear_ob_bot"])
-            and pd.notna(row["bear_ob_top"])
-            and (row["high"] >= row["bear_ob_bot"])
-            and (row["close"] <= row["bear_ob_top"])
-        )
-        bull_ob_ok = in_bull_ob if require_ob else True
-        bear_ob_ok = in_bear_ob if require_ob else True
+        ema_bull_ok = (row["close"] > row["ema_200"]) if use_ema200 else True
+        ema_bear_ok = (row["close"] < row["ema_200"]) if use_ema200 else True
 
-        in_bull_fvg = (
-            pd.notna(row["bull_fvg_bot"])
-            and pd.notna(row["bull_fvg_top"])
-            and (row["low"] <= row["bull_fvg_top"])
-            and (row["close"] >= row["bull_fvg_bot"])
-        )
-        in_bear_fvg = (
-            pd.notna(row["bear_fvg_bot"])
-            and pd.notna(row["bear_fvg_top"])
-            and (row["high"] >= row["bear_fvg_bot"])
-            and (row["close"] <= row["bear_fvg_top"])
-        )
+        eq_bull_ok = (pd.notna(row["eq_05"]) and row["close"] <= row["eq_05"]) if use_eq05 else True
+        eq_bear_ok = (pd.notna(row["eq_05"]) and row["close"] >= row["eq_05"]) if use_eq05 else True
 
-        if (
-            pd.notna(row["ema_200"])
-            and pd.notna(row["eq_05"])
-            and row["close"] > row["ema_200"]
-            and row["close"] <= row["eq_05"]
-            and in_bull_fvg
-            and has_bull_trigger
-            and bull_ob_ok
-        ):
+        fvg_bull_ok = _zone_touched(row["low"], row["high"], row["bull_fvg_bot"], row["bull_fvg_top"]) if use_fvg else True
+        fvg_bear_ok = _zone_touched(row["low"], row["high"], row["bear_fvg_bot"], row["bear_fvg_top"]) if use_fvg else True
+
+        ob_bull_ok = _zone_touched(row["low"], row["high"], row["bull_ob_bot"], row["bull_ob_top"]) if use_ob else True
+        ob_bear_ok = _zone_touched(row["low"], row["high"], row["bear_ob_bot"], row["bear_ob_top"]) if use_ob else True
+
+        # At least one zone/structure filter must be active
+        any_active = use_fvg or use_ob or require_bos_or_sweep
+        if not any_active:
+            continue
+
+        if bull_struct_ok and ema_bull_ok and eq_bull_ok and fvg_bull_ok and ob_bull_ok:
             entry_price = row["close"] + slippage_points
             in_position = {
                 "side": "LONG",
@@ -285,15 +288,7 @@ def run_smc_backtest(
                 "tp": entry_price + (sl_points * rr_ratio),
                 "entry_time": ts,
             }
-        elif (
-            pd.notna(row["ema_200"])
-            and pd.notna(row["eq_05"])
-            and row["close"] < row["ema_200"]
-            and row["close"] >= row["eq_05"]
-            and in_bear_fvg
-            and has_bear_trigger
-            and bear_ob_ok
-        ):
+        elif bear_struct_ok and ema_bear_ok and eq_bear_ok and fvg_bear_ok and ob_bear_ok:
             entry_price = row["close"] - slippage_points
             in_position = {
                 "side": "SHORT",
@@ -311,7 +306,7 @@ def run_smc_backtest(
             "net_pnl_pts": 0.0,
             "max_drawdown_pts": 0.0,
             "max_losing_streak": 0,
-        }
+        }, debug_counts
 
     trades_df["cum_pnl_pts"] = trades_df["net_pnl_pts"].cumsum()
     trades_df["peak_pnl"] = trades_df["cum_pnl_pts"].cummax()
@@ -334,27 +329,40 @@ def run_smc_backtest(
         "max_drawdown_pts": round(float(abs(trades_df["drawdown_pts"].min())), 2),
         "max_losing_streak": int(max_streak),
     }
-    return trades_df, summary
+    return trades_df, summary, debug_counts
 
 
 with st.sidebar:
-    st.header("SMC & Risk Settings")
-    days = st.slider("Lookback Days", 30, 365, 120, step=15)
-    interval = st.selectbox("Timeframe", ["15m", "1h", "5m"], index=0)
-    require_ob = st.checkbox("Require Order Block (OB) Retest", value=True)
-    sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=2500.0, value=400.0, step=50.0)
-    rr_ratio = st.number_input("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.5, step=0.25)
+    st.header("Data & SMC Filters")
+    days = st.slider("Lookback Days", 15, 365, 60, step=15)
+    interval = st.selectbox("Timeframe", ["5m", "15m", "1h"], index=1)
+
+    st.subheader("SMC Rules")
+    use_ob = st.checkbox("Order Block (OB) Touch", value=True)
+    use_fvg = st.checkbox("Fair Value Gap (FVG) Touch", value=True)
+    require_bos_or_sweep = st.checkbox("BOS / Sweep in last 10 bars", value=True)
+    use_ema200 = st.checkbox("200 EMA Trend Filter", value=False)
+    use_eq05 = st.checkbox("0.5 Discount/Premium Filter", value=False)
+
+    st.subheader("Risk & Execution")
+    sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=2500.0, value=300.0, step=50.0)
+    rr_ratio = st.number_input("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
     fee_pct = st.number_input("Fee per side (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
     slippage_pts = st.number_input("Slippage (Points)", min_value=0.0, max_value=200.0, value=10.0, step=5.0)
     max_daily_sl = st.number_input("Max Daily SL Cap", min_value=1, max_value=10, value=4, step=1)
     skip_weekends = st.checkbox("Skip Weekends (Sat/Sun)", value=True)
-    run_btn = st.button("Run SMC Backtest", type="primary")
 
-if run_btn:
+col_btn1, col_btn2 = st.columns([1, 2])
+with col_btn1:
+    run_btn = st.button("Run SMC Backtest", type="primary", use_container_width=True)
+with col_btn2:
+    auto_run = st.checkbox("Auto-run on load", value=True)
+
+if run_btn or auto_run:
     try:
-        with st.spinner("Fetching BTC data & running SMC + OB backtest..."):
+        with st.spinner(f"Fetching {interval} BTC data & running SMC backtest..."):
             df_ohlc, source_used = fetch_btc_ohlcv(days=int(days), interval=interval)
-            trades_df, summary = run_smc_backtest(
+            trades_df, summary, dbg = run_smc_backtest(
                 df_ohlc,
                 rr_ratio=float(rr_ratio),
                 sl_points=float(sl_points),
@@ -362,10 +370,18 @@ if run_btn:
                 slippage_points=float(slippage_pts),
                 max_daily_sl=int(max_daily_sl),
                 skip_weekends=bool(skip_weekends),
-                require_ob=bool(require_ob),
+                use_ema200=bool(use_ema200),
+                use_eq05=bool(use_eq05),
+                use_fvg=bool(use_fvg),
+                use_ob=bool(use_ob),
+                require_bos_or_sweep=bool(require_bos_or_sweep),
             )
 
-        st.caption(f"Data Source: {source_used} | Candles loaded: {len(df_ohlc)}")
+        st.caption(
+            f"Source: {source_used} | Timeframe: {interval} | Candles: {len(df_ohlc)} | "
+            f"Bull BOS: {dbg['bull_bos']} | Bear BOS: {dbg['bear_bos']} | "
+            f"Bull Sweep: {dbg['bull_sweep']} | Bear Sweep: {dbg['bear_sweep']}"
+        )
 
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Total Trades", summary["total_trades"])
@@ -381,6 +397,9 @@ if run_btn:
             st.subheader("Recent Trades")
             st.dataframe(trades_df.tail(25), use_container_width=True)
         else:
-            st.info("Aa parameters sathe koi SMC trade trigger thayo nathi. 'Require Order Block (OB) Retest' uncheck kari ne athva days vadhari ne test karo.")
+            st.warning(
+                "Aa current filters sathe 0 trades malya che. "
+                "Sidebar ma '200 EMA' / '0.5 Filter' off rakhi ne, athva 'OB' ane 'FVG' mathi ek option test kari juo."
+            )
     except Exception as e:
         st.error(f"Error: {e}")
