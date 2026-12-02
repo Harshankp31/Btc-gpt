@@ -1,90 +1,232 @@
-import streamlit as st
-from backtest_sweep import BacktestConfig, fetch_btc_klines, run_failed_breakout_backtest
+import numpy as np
+import pandas as pd
 
-st.set_page_config(
-    page_title="BTC Liquidity Sweep Backtest",
-    page_icon="📉",
-    layout="wide",
-)
 
-st.title("BTC Failed Breakout / Liquidity Sweep Backtest")
-st.caption("Rule-based reversal backtest with trading fees, slippage, daily SL cap, and weekend filter")
+def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars: int = 40) -> pd.DataFrame:
+    out = df.copy()
+    win = swing_lookback * 2 + 1
 
-with st.sidebar:
-    st.header("Backtest Settings")
-    symbol = st.text_input("Symbol", value="BTCUSDT").strip().upper() or "BTCUSDT"
-    interval = st.selectbox("Timeframe", options=["5m", "15m", "1h"], index=1)
-    bars = st.slider("Number of Candles", min_value=300, max_value=3000, value=1500, step=100)
+    out["swing_high"] = out["high"].rolling(win, center=True).max()
+    out["swing_low"] = out["low"].rolling(win, center=True).min()
 
-    st.divider()
-    st.header("Strategy & Risk")
-    lookback = st.slider("Lookback Candles", min_value=6, max_value=60, value=20, step=2)
-    min_range_pct = st.slider("Min Range Width (%)", min_value=0.1, max_value=3.0, value=0.6, step=0.1)
-    sl_buffer_pct = st.slider("SL Wick Buffer (%)", min_value=0.05, max_value=1.0, value=0.15, step=0.05)
-    rr_ratio = st.slider("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
-    risk_per_trade_pct = st.slider("Risk per Trade (%)", min_value=0.25, max_value=5.0, value=1.0, step=0.25)
-    max_daily_sl = st.slider("Max Daily Stop-Loss", min_value=1, max_value=8, value=3, step=1)
-    cooldown_bars = st.slider("Cooldown Candles After Trade", min_value=0, max_value=20, value=4, step=1)
-    skip_weekends = st.checkbox("Skip Weekends (Sat/Sun)", value=True)
+    out["last_swing_high"] = out["swing_high"].ffill().shift(1)
+    out["last_swing_low"] = out["swing_low"].ffill().shift(1)
+    out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    st.divider()
-    st.header("Execution Costs")
-    capital = st.number_input("Initial Capital ($)", min_value=100.0, max_value=1000000.0, value=10000.0, step=500.0)
-    fee_pct = st.number_input("Fee per Side (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
-    slippage_pct = st.number_input("Slippage per Side (%)", min_value=0.0, max_value=0.5, value=0.03, step=0.01)
+    # Break of Structure (BOS)
+    out["bull_bos"] = (out["close"] > out["last_swing_high"]) & (out["close"].shift(1) <= out["last_swing_high"])
+    out["bear_bos"] = (out["close"] < out["last_swing_low"]) & (out["close"].shift(1) >= out["last_swing_low"])
 
-    st.button("Refresh Backtest", type="primary", use_container_width=True)
+    # Liquidity Sweep
+    out["bull_sweep"] = (out["low"] < out["last_swing_low"]) & (out["close"] > out["last_swing_low"])
+    out["bear_sweep"] = (out["high"] > out["last_swing_high"]) & (out["close"] < out["last_swing_high"])
 
-cfg = BacktestConfig(
-    symbol=symbol,
-    interval=interval,
-    bars=bars,
-    lookback=lookback,
-    min_range_pct=min_range_pct / 100.0,
-    sl_buffer_pct=sl_buffer_pct / 100.0,
-    rr_ratio=rr_ratio,
-    fee_rate=fee_pct / 100.0,
-    slippage_pct=slippage_pct / 100.0,
-    capital=capital,
-    risk_per_trade_pct=risk_per_trade_pct / 100.0,
-    max_daily_sl=max_daily_sl,
-    skip_weekends=skip_weekends,
-    cooldown_bars=cooldown_bars,
-)
+    # Order Block zones formed on BOS (previous candle range)
+    out["bull_ob_top"] = pd.Series(
+        np.where(out["bull_bos"], out["high"].shift(1), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
+    out["bull_ob_bot"] = pd.Series(
+        np.where(out["bull_bos"], out["low"].shift(1), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
 
-with st.spinner("Fetching data and running backtest..."):
-    df = fetch_btc_klines(cfg.symbol, cfg.interval, cfg.bars)
-    result = run_failed_breakout_backtest(df, cfg)
+    out["bear_ob_top"] = pd.Series(
+        np.where(out["bear_bos"], out["high"].shift(1), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
+    out["bear_ob_bot"] = pd.Series(
+        np.where(out["bear_bos"], out["low"].shift(1), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
 
-summary = result["summary"]
-trades_df = result["trades"]
+    # 3-candle Fair Value Gap (FVG)
+    out["bull_fvg_top"] = pd.Series(
+        np.where(out["high"].shift(2) < out["low"], out["low"], np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
+    out["bull_fvg_bot"] = pd.Series(
+        np.where(out["high"].shift(2) < out["low"], out["high"].shift(2), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
 
-col1, col2, col3, col4, col5 = st.columns(5)
-col1.metric("Net Profit", f"${summary['net_profit']:,.2f}", f"{summary['return_pct']}%")
-col2.metric("Final Equity", f"${summary['final_equity']:,.2f}")
-col3.metric("Win Rate", f"{summary['win_rate_pct']}%", f"{summary['total_trades']} trades")
-col4.metric("Max Drawdown", f"${summary['max_drawdown']:,.2f}")
-col5.metric("Max Loss Streak", f"{summary['max_consec_losses']}")
+    out["bear_fvg_top"] = pd.Series(
+        np.where(out["low"].shift(2) > out["high"], out["low"].shift(2), np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
+    out["bear_fvg_bot"] = pd.Series(
+        np.where(out["low"].shift(2) > out["high"], out["high"], np.nan), index=out.index
+    ).ffill(limit=ob_max_age_bars)
 
-st.caption(f"Total Fees Paid: ${summary['total_fees_paid']:,.2f} | Latest Candle: {df['timestamp'].iloc[-1]}")
+    # 0.5 Range Equilibrium
+    range_high = out["high"].rolling(30).max()
+    range_low = out["low"].rolling(30).min()
+    out["eq_05"] = range_low + 0.5 * (range_high - range_low)
+    return out
 
-if not trades_df.empty:
-    tab1, tab2, tab3 = st.tabs(["Equity Curve", "Trade Log", "Recent Candles"])
 
-    with tab1:
-        st.line_chart(trades_df.set_index("exit_time")["equity"], use_container_width=True)
+def _zone_retested(low: float, high: float, bot: float, top: float, buffer_pts: float = 0.0) -> bool:
+    if pd.isna(bot) or pd.isna(top):
+        return False
+    zone_low = min(bot, top) - buffer_pts
+    zone_high = max(bot, top) + buffer_pts
+    return (high >= zone_low) and (low <= zone_high)
 
-    with tab2:
-        st.dataframe(trades_df, use_container_width=True, hide_index=True)
-        csv_data = trades_df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="Download Trades CSV",
-            data=csv_data,
-            file_name=f"{cfg.symbol}_{cfg.interval}_sweep_trades.csv",
-            mime="text/csv",
-        )
 
-    with tab3:
-        st.dataframe(df.tail(50), use_container_width=True, hide_index=True)
-else:
-    st.warning("આ પેરામીટર્સ સાથે કોઈ ટ્રેડ મળ્યો નથી. Lookback અથવા Min Range Width (%) ઘટાડીને ફરી પ્રયાસ કરો.")
+def run_smc_backtest(
+    df: pd.DataFrame,
+    rr_ratio: float = 2.0,
+    sl_points: float = 250.0,
+    fee_rate: float = 0.0005,
+    slippage_points: float = 10.0,
+    max_daily_sl: int = 4,
+    skip_weekends: bool = True,
+    swing_lookback: int = 3,
+    ob_max_age_bars: int = 40,
+    ob_buffer_pts: float = 35.0,
+    structure_lookback: int = 15,
+    ob_mode: str = "ob_or_fvg",  # "require_ob" | "ob_or_fvg" | "off"
+    use_ema200: bool = False,
+    use_eq05: bool = False,
+) -> tuple[pd.DataFrame, dict, dict]:
+    data = add_smc_features(df, swing_lookback=swing_lookback, ob_max_age_bars=ob_max_age_bars)
+    trades = []
+    in_position = None
+    daily_sl_count: dict[str, int] = {}
+
+    debug_counts = {
+        "bull_bos": int(data["bull_bos"].sum()),
+        "bear_bos": int(data["bear_bos"].sum()),
+        "bull_sweep": int(data["bull_sweep"].sum()),
+        "bear_sweep": int(data["bear_sweep"].sum()),
+    }
+
+    for i in range(40, len(data)):
+        row = data.iloc[i]
+        ts = row["timestamp"]
+        day_key = ts.strftime("%Y-%m-%d")
+
+        if skip_weekends and ts.weekday() >= 5:
+            continue
+
+        if in_position is not None:
+            side = in_position["side"]
+            sl = in_position["sl"]
+            tp = in_position["tp"]
+            exit_price = None
+            outcome = None
+
+            if side == "LONG":
+                if row["low"] <= sl:
+                    exit_price = sl - slippage_points
+                    outcome = "LOSS"
+                elif row["high"] >= tp:
+                    exit_price = tp - slippage_points
+                    outcome = "WIN"
+            else:
+                if row["high"] >= sl:
+                    exit_price = sl + slippage_points
+                    outcome = "LOSS"
+                elif row["low"] <= tp:
+                    exit_price = tp + slippage_points
+                    outcome = "WIN"
+
+            if outcome is not None:
+                entry_p = in_position["entry"]
+                raw_pnl = (exit_price - entry_p) if side == "LONG" else (entry_p - exit_price)
+                fees = (entry_p + exit_price) * fee_rate
+                net_pnl = raw_pnl - fees
+
+                if outcome == "LOSS":
+                    daily_sl_count[day_key] = daily_sl_count.get(day_key, 0) + 1
+
+                trades.append(
+                    {
+                        "entry_time": in_position["entry_time"],
+                        "exit_time": ts,
+                        "side": side,
+                        "entry": round(entry_p, 2),
+                        "sl": round(sl, 2),
+                        "tp": round(tp, 2),
+                        "exit": round(exit_price, 2),
+                        "fees_pts": round(fees, 2),
+                        "net_pnl_pts": round(net_pnl, 2),
+                        "outcome": outcome,
+                    }
+                )
+                in_position = None
+            continue
+
+        if daily_sl_count.get(day_key, 0) >= max_daily_sl:
+            continue
+
+        win_slice = data.iloc[max(0, i - structure_lookback) : i + 1]
+        bull_struct_ok = bool(win_slice["bull_sweep"].any() or win_slice["bull_bos"].any())
+        bear_struct_ok = bool(win_slice["bear_sweep"].any() or win_slice["bear_bos"].any())
+
+        bull_ob_hit = _zone_retested(row["low"], row["high"], row["bull_ob_bot"], row["bull_ob_top"], ob_buffer_pts)
+        bear_ob_hit = _zone_retested(row["low"], row["high"], row["bear_ob_bot"], row["bear_ob_top"], ob_buffer_pts)
+
+        bull_fvg_hit = _zone_retested(row["low"], row["high"], row["bull_fvg_bot"], row["bull_fvg_top"], ob_buffer_pts)
+        bear_fvg_hit = _zone_retested(row["low"], row["high"], row["bear_fvg_bot"], row["bear_fvg_top"], ob_buffer_pts)
+
+        if ob_mode == "require_ob":
+            bull_poi_ok = bull_ob_hit
+            bear_poi_ok = bear_ob_hit
+        elif ob_mode == "ob_or_fvg":
+            bull_poi_ok = bull_ob_hit or bull_fvg_hit
+            bear_poi_ok = bear_ob_hit or bear_fvg_hit
+        else:  # "off"
+            bull_poi_ok = bull_fvg_hit
+            bear_poi_ok = bear_fvg_hit
+
+        ema_bull_ok = (pd.notna(row["ema_200"]) and row["close"] > row["ema_200"]) if use_ema200 else True
+        ema_bear_ok = (pd.notna(row["ema_200"]) and row["close"] < row["ema_200"]) if use_ema200 else True
+
+        eq_bull_ok = (pd.notna(row["eq_05"]) and row["close"] <= row["eq_05"]) if use_eq05 else True
+        eq_bear_ok = (pd.notna(row["eq_05"]) and row["close"] >= row["eq_05"]) if use_eq05 else True
+
+        if bull_struct_ok and bull_poi_ok and ema_bull_ok and eq_bull_ok:
+            entry_price = row["close"] + slippage_points
+            in_position = {
+                "side": "LONG",
+                "entry": entry_price,
+                "sl": entry_price - sl_points,
+                "tp": entry_price + (sl_points * rr_ratio),
+                "entry_time": ts,
+            }
+        elif bear_struct_ok and bear_poi_ok and ema_bear_ok and eq_bear_ok:
+            entry_price = row["close"] - slippage_points
+            in_position = {
+                "side": "SHORT",
+                "entry": entry_price,
+                "sl": entry_price + sl_points,
+                "tp": entry_price - (sl_points * rr_ratio),
+                "entry_time": ts,
+            }
+
+    trades_df = pd.DataFrame(trades)
+    if trades_df.empty:
+        return trades_df, {
+            "total_trades": 0,
+            "win_rate_pct": 0.0,
+            "net_pnl_pts": 0.0,
+            "max_drawdown_pts": 0.0,
+            "max_losing_streak": 0,
+        }, debug_counts
+
+    trades_df["cum_pnl_pts"] = trades_df["net_pnl_pts"].cumsum()
+    trades_df["peak_pnl"] = trades_df["cum_pnl_pts"].cummax()
+    trades_df["drawdown_pts"] = trades_df["cum_pnl_pts"] - trades_df["peak_pnl"]
+
+    streak = 0
+    max_streak = 0
+    for out_val in trades_df["outcome"]:
+        if out_val == "LOSS":
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+
+    wins = (trades_df["outcome"] == "WIN").sum()
+    summary = {
+        "total_trades": int(len(trades_df)),
+        "win_rate_pct": round((wins / len(trades_df)) * 100, 2),
+        "net_pnl_pts": round(float(trades_df["cum_pnl_pts"].iloc[-1]), 2),
+        "max_drawdown_pts": round(float(abs(trades_df["drawdown_pts"].min())), 2),
+        "max_losing_streak": int(max_streak),
+    }
+    return trades_df, summary, debug_counts
