@@ -1,5 +1,123 @@
 import numpy as np
 import pandas as pd
+import requests
+import streamlit as st
+
+st.set_page_config(page_title="BTC SMC + OB Backtester", layout="wide")
+st.title("BTC Smart Money Concepts (SMC) + Order Block Backtester")
+
+
+def _to_df(rows: list[dict], limit_candles: int) -> pd.DataFrame:
+    if not rows:
+        raise RuntimeError("No candles returned from API.")
+    df = pd.DataFrame(rows[-limit_candles:])
+    df["timestamp"] = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True)
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+    df = (
+        df[["timestamp", "open", "high", "low", "close", "volume"]]
+        .drop_duplicates("timestamp")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+    return df
+
+
+def fetch_from_binance(base_url: str, symbol: str, interval: str, total_needed: int) -> pd.DataFrame:
+    all_rows = []
+    end_time = None
+    limit_per_call = 1000
+
+    while len(all_rows) < total_needed:
+        params = {"symbol": symbol, "interval": interval, "limit": limit_per_call}
+        if end_time is not None:
+            params["endTime"] = end_time
+
+        resp = requests.get(f"{base_url}/api/v3/klines", params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if not data:
+            break
+
+        batch = [
+            {
+                "timestamp_ms": r[0],
+                "open": r[1],
+                "high": r[2],
+                "low": r[3],
+                "close": r[4],
+                "volume": r[5],
+            }
+            for r in data
+        ]
+        all_rows = batch + all_rows
+        end_time = data[0][0] - 1
+
+        if len(data) < limit_per_call:
+            break
+
+    return _to_df(all_rows, total_needed)
+
+
+def fetch_from_bybit(interval: str, total_needed: int) -> pd.DataFrame:
+    bybit_map = {"1m": "1", "3m": "3", "5m": "5", "15m": "15", "1h": "60", "4h": "240"}
+    iv = bybit_map.get(interval, "15")
+    all_rows = []
+    end_ms = None
+
+    while len(all_rows) < total_needed:
+        params = {"category": "linear", "symbol": "BTCUSDT", "interval": iv, "limit": 1000}
+        if end_ms is not None:
+            params["end"] = end_ms
+
+        resp = requests.get("https://api.bybit.com/v5/market/kline", params=params, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        rows = payload.get("result", {}).get("list", [])
+        if not rows:
+            break
+
+        rows_sorted = list(reversed(rows))
+        batch = [
+            {
+                "timestamp_ms": int(r[0]),
+                "open": r[1],
+                "high": r[2],
+                "low": r[3],
+                "close": r[4],
+                "volume": r[5],
+            }
+            for r in rows_sorted
+        ]
+        all_rows = batch + all_rows
+        end_ms = int(rows_sorted[0][0]) - 1
+
+        if len(rows) < 1000:
+            break
+
+    return _to_df(all_rows, total_needed)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_btc_ohlcv(days: int = 60, interval: str = "15m") -> tuple[pd.DataFrame, str]:
+    interval_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
+    mins = interval_minutes.get(interval, 15)
+    total_needed = max(300, int((days * 24 * 60) / mins))
+
+    errors = []
+    for label, fn in [
+        ("Binance Global", lambda: fetch_from_binance("https://api.binance.com", "BTCUSDT", interval, total_needed)),
+        ("Binance US", lambda: fetch_from_binance("https://api.binance.us", "BTCUSD", interval, total_needed)),
+        ("Bybit Linear", lambda: fetch_from_bybit(interval, total_needed)),
+    ]:
+        try:
+            df = fn()
+            if not df.empty:
+                return df, label
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    raise RuntimeError("All data sources failed -> " + " | ".join(errors))
 
 
 def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars: int = 40) -> pd.DataFrame:
@@ -13,15 +131,12 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars:
     out["last_swing_low"] = out["swing_low"].ffill().shift(1)
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    # Break of Structure (BOS)
     out["bull_bos"] = (out["close"] > out["last_swing_high"]) & (out["close"].shift(1) <= out["last_swing_high"])
     out["bear_bos"] = (out["close"] < out["last_swing_low"]) & (out["close"].shift(1) >= out["last_swing_low"])
 
-    # Liquidity Sweep
     out["bull_sweep"] = (out["low"] < out["last_swing_low"]) & (out["close"] > out["last_swing_low"])
     out["bear_sweep"] = (out["high"] > out["last_swing_high"]) & (out["close"] < out["last_swing_high"])
 
-    # Order Block zones formed on BOS (previous candle range)
     out["bull_ob_top"] = pd.Series(
         np.where(out["bull_bos"], out["high"].shift(1), np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
@@ -36,7 +151,6 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars:
         np.where(out["bear_bos"], out["low"].shift(1), np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
 
-    # 3-candle Fair Value Gap (FVG)
     out["bull_fvg_top"] = pd.Series(
         np.where(out["high"].shift(2) < out["low"], out["low"], np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
@@ -51,7 +165,6 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars:
         np.where(out["low"].shift(2) > out["high"], out["high"], np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
 
-    # 0.5 Range Equilibrium
     range_high = out["high"].rolling(30).max()
     range_low = out["low"].rolling(30).min()
     out["eq_05"] = range_low + 0.5 * (range_high - range_low)
@@ -78,7 +191,7 @@ def run_smc_backtest(
     ob_max_age_bars: int = 40,
     ob_buffer_pts: float = 35.0,
     structure_lookback: int = 15,
-    ob_mode: str = "ob_or_fvg",  # "require_ob" | "ob_or_fvg" | "off"
+    ob_mode: str = "ob_or_fvg",
     use_ema200: bool = False,
     use_eq05: bool = False,
 ) -> tuple[pd.DataFrame, dict, dict]:
@@ -169,7 +282,7 @@ def run_smc_backtest(
         elif ob_mode == "ob_or_fvg":
             bull_poi_ok = bull_ob_hit or bull_fvg_hit
             bear_poi_ok = bear_ob_hit or bear_fvg_hit
-        else:  # "off"
+        else:
             bull_poi_ok = bull_fvg_hit
             bear_poi_ok = bear_fvg_hit
 
@@ -230,3 +343,91 @@ def run_smc_backtest(
         "max_losing_streak": int(max_streak),
     }
     return trades_df, summary, debug_counts
+
+
+with st.sidebar:
+    st.header("Data & Timeframe")
+    days = st.slider("Lookback Days", 15, 365, 60, step=15)
+    interval = st.selectbox("Timeframe", ["5m", "15m", "1h"], index=1)
+
+    st.header("Order Block & SMC Controls")
+    ob_mode = st.selectbox(
+        "OB Mode",
+        options=["ob_or_fvg", "require_ob", "off"],
+        format_func=lambda x: {
+            "ob_or_fvg": "OB or FVG (Recommended)",
+            "require_ob": "Require OB Retest Only",
+            "off": "FVG Only (OB Off)",
+        }[x],
+        index=0,
+    )
+    swing_lookback = st.slider("Swing Lookback Bars", min_value=1, max_value=10, value=3, step=1)
+    ob_max_age_bars = st.slider("OB / FVG Max Age (Bars)", min_value=10, max_value=100, value=40, step=5)
+    ob_buffer_pts = st.number_input("OB / Zone Buffer (Points)", min_value=0.0, max_value=300.0, value=35.0, step=5.0)
+    structure_lookback = st.slider("BOS / Sweep Lookback (Bars)", min_value=3, max_value=30, value=15, step=1)
+
+    st.subheader("Optional Trend / Range Filters")
+    use_ema200 = st.checkbox("200 EMA Trend Filter", value=False)
+    use_eq05 = st.checkbox("0.5 Discount/Premium Filter", value=False)
+
+    st.header("Risk & Friction")
+    sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=2500.0, value=250.0, step=25.0)
+    rr_ratio = st.number_input("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
+    fee_pct = st.number_input("Fee per side (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
+    slippage_pts = st.number_input("Slippage (Points)", min_value=0.0, max_value=200.0, value=10.0, step=5.0)
+    max_daily_sl = st.number_input("Max Daily SL Cap", min_value=1, max_value=10, value=4, step=1)
+    skip_weekends = st.checkbox("Skip Weekends (Sat/Sun)", value=True)
+
+col_btn1, col_btn2 = st.columns([1, 2])
+with col_btn1:
+    run_btn = st.button("Run SMC Backtest", type="primary", use_container_width=True)
+with col_btn2:
+    auto_run = st.checkbox("Auto-run on load", value=True)
+
+if run_btn or auto_run:
+    try:
+        with st.spinner(f"Fetching {interval} BTC data & running SMC + OB backtest..."):
+            df_ohlc, source_used = fetch_btc_ohlcv(days=int(days), interval=interval)
+            trades_df, summary, dbg = run_smc_backtest(
+                df_ohlc,
+                rr_ratio=float(rr_ratio),
+                sl_points=float(sl_points),
+                fee_rate=float(fee_pct) / 100.0,
+                slippage_points=float(slippage_pts),
+                max_daily_sl=int(max_daily_sl),
+                skip_weekends=bool(skip_weekends),
+                swing_lookback=int(swing_lookback),
+                ob_max_age_bars=int(ob_max_age_bars),
+                ob_buffer_pts=float(ob_buffer_pts),
+                structure_lookback=int(structure_lookback),
+                ob_mode=str(ob_mode),
+                use_ema200=bool(use_ema200),
+                use_eq05=bool(use_eq05),
+            )
+
+        st.caption(
+            f"Source: {source_used} | Timeframe: {interval} | Candles: {len(df_ohlc)} | "
+            f"Bull BOS: {dbg['bull_bos']} | Bear BOS: {dbg['bear_bos']} | "
+            f"Bull Sweep: {dbg['bull_sweep']} | Bear Sweep: {dbg['bear_sweep']}"
+        )
+
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Total Trades", summary["total_trades"])
+        c2.metric("Win Rate (%)", f"{summary['win_rate_pct']}%")
+        c3.metric("Net PnL (Pts)", summary["net_pnl_pts"])
+        c4.metric("Max Drawdown (Pts)", summary["max_drawdown_pts"])
+        c5.metric("Max Losing Streak", summary["max_losing_streak"])
+
+        if not trades_df.empty:
+            st.subheader("Cumulative PnL Curve (Points)")
+            st.line_chart(trades_df.set_index("exit_time")["cum_pnl_pts"])
+
+            st.subheader("Recent Trades")
+            st.dataframe(trades_df.tail(25), use_container_width=True)
+        else:
+            st.warning(
+                "No trades triggered with current settings. Try lowering Swing Lookback to 2, "
+                "increasing OB Buffer to 50-75 pts, or switching OB Mode to 'OB or FVG'."
+            )
+    except Exception as e:
+        st.error(f"Error: {e}")
