@@ -120,37 +120,36 @@ def fetch_btc_ohlcv(days: int = 60, interval: str = "15m") -> tuple[pd.DataFrame
     raise RuntimeError("All data sources failed -> " + " | ".join(errors))
 
 
-def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars: int = 40) -> pd.DataFrame:
+def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5, ob_max_age_bars: int = 40) -> pd.DataFrame:
     out = df.copy()
-    win = swing_lookback * 2 + 1
 
-    out["swing_high"] = out["high"].rolling(win, center=True).max()
-    out["swing_low"] = out["low"].rolling(win, center=True).min()
-
-    out["last_swing_high"] = out["swing_high"].ffill().shift(1)
-    out["last_swing_low"] = out["swing_low"].ffill().shift(1)
+    # Non-lookahead trailing swing highs & lows (previous N candles, shifted by 1)
+    out["prev_swing_high"] = out["high"].rolling(swing_lookback).max().shift(1)
+    out["prev_swing_low"] = out["low"].rolling(swing_lookback).min().shift(1)
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    out["bull_bos"] = (out["close"] > out["last_swing_high"]) & (out["close"].shift(1) <= out["last_swing_high"])
-    out["bear_bos"] = (out["close"] < out["last_swing_low"]) & (out["close"].shift(1) >= out["last_swing_low"])
+    # Break of Structure (BOS): candle closes above/below prior N-bar swing
+    out["bull_bos"] = (out["close"] > out["prev_swing_high"]) & (out["close"].shift(1) <= out["prev_swing_high"])
+    out["bear_bos"] = (out["close"] < out["prev_swing_low"]) & (out["close"].shift(1) >= out["prev_swing_low"])
 
-    out["bull_sweep"] = (out["low"] < out["last_swing_low"]) & (out["close"] > out["last_swing_low"])
-    out["bear_sweep"] = (out["high"] > out["last_swing_high"]) & (out["close"] < out["last_swing_high"])
+    # Liquidity Sweep: wick pierces swing high/low, candle closes back inside
+    out["bull_sweep"] = (out["low"] < out["prev_swing_low"]) & (out["close"] > out["prev_swing_low"])
+    out["bear_sweep"] = (out["high"] > out["prev_swing_high"]) & (out["close"] < out["prev_swing_high"])
 
-    out["bull_ob_top"] = pd.Series(
-        np.where(out["bull_bos"], out["high"].shift(1), np.nan), index=out.index
-    ).ffill(limit=ob_max_age_bars)
-    out["bull_ob_bot"] = pd.Series(
-        np.where(out["bull_bos"], out["low"].shift(1), np.nan), index=out.index
-    ).ffill(limit=ob_max_age_bars)
+    # Order Block (OB): candle right before the BOS breakout candle
+    # For Bullish OB: use the previous candle's high/low (or bearish candle before impulse)
+    bull_ob_hi = np.where(out["bull_bos"], np.maximum(out["open"].shift(1), out["close"].shift(1)), np.nan)
+    bull_ob_lo = np.where(out["bull_bos"], out["low"].shift(1), np.nan)
 
-    out["bear_ob_top"] = pd.Series(
-        np.where(out["bear_bos"], out["high"].shift(1), np.nan), index=out.index
-    ).ffill(limit=ob_max_age_bars)
-    out["bear_ob_bot"] = pd.Series(
-        np.where(out["bear_bos"], out["low"].shift(1), np.nan), index=out.index
-    ).ffill(limit=ob_max_age_bars)
+    bear_ob_hi = np.where(out["bear_bos"], out["high"].shift(1), np.nan)
+    bear_ob_lo = np.where(out["bear_bos"], np.minimum(out["open"].shift(1), out["close"].shift(1)), np.nan)
 
+    out["bull_ob_top"] = pd.Series(bull_ob_hi, index=out.index).ffill(limit=ob_max_age_bars)
+    out["bull_ob_bot"] = pd.Series(bull_ob_lo, index=out.index).ffill(limit=ob_max_age_bars)
+    out["bear_ob_top"] = pd.Series(bear_ob_hi, index=out.index).ffill(limit=ob_max_age_bars)
+    out["bear_ob_bot"] = pd.Series(bear_ob_lo, index=out.index).ffill(limit=ob_max_age_bars)
+
+    # 3-candle Fair Value Gap (FVG)
     out["bull_fvg_top"] = pd.Series(
         np.where(out["high"].shift(2) < out["low"], out["low"], np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
@@ -165,6 +164,7 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 3, ob_max_age_bars:
         np.where(out["low"].shift(2) > out["high"], out["high"], np.nan), index=out.index
     ).ffill(limit=ob_max_age_bars)
 
+    # 0.5 Equilibrium
     range_high = out["high"].rolling(30).max()
     range_low = out["low"].rolling(30).min()
     out["eq_05"] = range_low + 0.5 * (range_high - range_low)
@@ -187,11 +187,11 @@ def run_smc_backtest(
     slippage_points: float = 10.0,
     max_daily_sl: int = 4,
     skip_weekends: bool = True,
-    swing_lookback: int = 3,
+    swing_lookback: int = 5,
     ob_max_age_bars: int = 40,
     ob_buffer_pts: float = 35.0,
     structure_lookback: int = 15,
-    ob_mode: str = "ob_or_fvg",
+    ob_mode: str = "require_ob",
     use_ema200: bool = False,
     use_eq05: bool = False,
 ) -> tuple[pd.DataFrame, dict, dict]:
@@ -205,6 +205,8 @@ def run_smc_backtest(
         "bear_bos": int(data["bear_bos"].sum()),
         "bull_sweep": int(data["bull_sweep"].sum()),
         "bear_sweep": int(data["bear_sweep"].sum()),
+        "active_bull_ob_bars": int(data["bull_ob_top"].notna().sum()),
+        "active_bear_ob_bars": int(data["bear_ob_top"].notna().sum()),
     }
 
     for i in range(40, len(data)):
@@ -266,7 +268,8 @@ def run_smc_backtest(
         if daily_sl_count.get(day_key, 0) >= max_daily_sl:
             continue
 
-        win_slice = data.iloc[max(0, i - structure_lookback) : i + 1]
+        # Exclude current bar so OB forms on an earlier bar and gets retested on bar i
+        win_slice = data.iloc[max(0, i - structure_lookback) : i]
         bull_struct_ok = bool(win_slice["bull_sweep"].any() or win_slice["bull_bos"].any())
         bear_struct_ok = bool(win_slice["bear_sweep"].any() or win_slice["bear_bos"].any())
 
@@ -353,15 +356,15 @@ with st.sidebar:
     st.header("Order Block & SMC Controls")
     ob_mode = st.selectbox(
         "OB Mode",
-        options=["ob_or_fvg", "require_ob", "off"],
+        options=["require_ob", "ob_or_fvg", "off"],
         format_func=lambda x: {
-            "ob_or_fvg": "OB or FVG (Recommended)",
             "require_ob": "Require OB Retest Only",
+            "ob_or_fvg": "OB or FVG",
             "off": "FVG Only (OB Off)",
         }[x],
         index=0,
     )
-    swing_lookback = st.slider("Swing Lookback Bars", min_value=1, max_value=10, value=3, step=1)
+    swing_lookback = st.slider("Swing Lookback Bars", min_value=2, max_value=15, value=5, step=1)
     ob_max_age_bars = st.slider("OB / FVG Max Age (Bars)", min_value=10, max_value=100, value=40, step=5)
     ob_buffer_pts = st.number_input("OB / Zone Buffer (Points)", min_value=0.0, max_value=300.0, value=35.0, step=5.0)
     structure_lookback = st.slider("BOS / Sweep Lookback (Bars)", min_value=3, max_value=30, value=15, step=1)
@@ -426,8 +429,7 @@ if run_btn or auto_run:
             st.dataframe(trades_df.tail(25), use_container_width=True)
         else:
             st.warning(
-                "No trades triggered with current settings. Try lowering Swing Lookback to 2, "
-                "increasing OB Buffer to 50-75 pts, or switching OB Mode to 'OB or FVG'."
+                "0 trades triggered. Check the caption above for Bull/Bear BOS counts."
             )
     except Exception as e:
         st.error(f"Error: {e}")
