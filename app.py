@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC SMC & Sweep Backtester", layout="wide")
-st.title("BTC SMC, Liquidity Sweep & Order Block Backtester")
+st.set_page_config(page_title="BTC Liquidity Sweep Backtester", layout="wide")
+st.title("BTC Previous High / Low Liquidity Sweep Backtester")
 
 
 def _to_df(rows: list[dict], limit_candles: int) -> pd.DataFrame:
@@ -126,42 +126,23 @@ def fetch_btc_ohlcv(days: int = 90, interval: str = "15m") -> tuple[pd.DataFrame
     raise RuntimeError("All data sources failed -> " + " | ".join(errors))
 
 
-def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5, zone_max_age: int = 40) -> pd.DataFrame:
+def add_sweep_features(df: pd.DataFrame, lookback: int = 10, min_sweep_pts: float = 0.0) -> pd.DataFrame:
     out = df.copy()
-
-    out["prev_swing_high"] = out["high"].rolling(swing_lookback).max().shift(1)
-    out["prev_swing_low"] = out["low"].rolling(swing_lookback).min().shift(1)
+    out["prev_high"] = out["high"].rolling(lookback).max().shift(1)
+    out["prev_low"] = out["low"].rolling(lookback).min().shift(1)
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    out["bull_bos"] = (out["close"] > out["prev_swing_high"]) & (out["close"].shift(1) <= out["prev_swing_high"])
-    out["bear_bos"] = (out["close"] < out["prev_swing_low"]) & (out["close"].shift(1) >= out["prev_swing_low"])
+    # Sweep previous low and close back above it -> Long entry signal
+    out["bull_sweep"] = (
+        (out["low"] < (out["prev_low"] - min_sweep_pts))
+        & (out["close"] > out["prev_low"])
+    )
 
-    out["bull_sweep"] = (out["low"] < out["prev_swing_low"]) & (out["close"] > out["prev_swing_low"])
-    out["bear_sweep"] = (out["high"] > out["prev_swing_high"]) & (out["close"] < out["prev_swing_high"])
-
-    bull_ob_hi = np.where(out["bull_bos"], np.maximum(out["open"].shift(1), out["close"].shift(1)), np.nan)
-    bull_ob_lo = np.where(out["bull_bos"], out["low"].shift(1), np.nan)
-    bear_ob_hi = np.where(out["bear_bos"], out["high"].shift(1), np.nan)
-    bear_ob_lo = np.where(out["bear_bos"], np.minimum(out["open"].shift(1), out["close"].shift(1)), np.nan)
-
-    out["bull_ob_top"] = pd.Series(bull_ob_hi, index=out.index).ffill(limit=zone_max_age)
-    out["bull_ob_bot"] = pd.Series(bull_ob_lo, index=out.index).ffill(limit=zone_max_age)
-    out["bear_ob_top"] = pd.Series(bear_ob_hi, index=out.index).ffill(limit=zone_max_age)
-    out["bear_ob_bot"] = pd.Series(bear_ob_lo, index=out.index).ffill(limit=zone_max_age)
-
-    out["bull_fvg_top"] = pd.Series(
-        np.where(out["high"].shift(2) < out["low"], out["low"], np.nan), index=out.index
-    ).ffill(limit=zone_max_age)
-    out["bull_fvg_bot"] = pd.Series(
-        np.where(out["high"].shift(2) < out["low"], out["high"].shift(2), np.nan), index=out.index
-    ).ffill(limit=zone_max_age)
-
-    out["bear_fvg_top"] = pd.Series(
-        np.where(out["low"].shift(2) > out["high"], out["low"].shift(2), np.nan), index=out.index
-    ).ffill(limit=zone_max_age)
-    out["bear_fvg_bot"] = pd.Series(
-        np.where(out["low"].shift(2) > out["high"], out["high"], np.nan), index=out.index
-    ).ffill(limit=zone_max_age)
+    # Sweep previous high and close back below it -> Short entry signal
+    out["bear_sweep"] = (
+        (out["high"] > (out["prev_high"] + min_sweep_pts))
+        & (out["close"] < out["prev_high"])
+    )
 
     range_high = out["high"].rolling(30).max()
     range_low = out["low"].rolling(30).min()
@@ -169,44 +150,31 @@ def add_smc_features(df: pd.DataFrame, swing_lookback: int = 5, zone_max_age: in
     return out
 
 
-def _zone_retested(low: float, high: float, bot: float, top: float, buffer_pts: float = 0.0) -> bool:
-    if pd.isna(bot) or pd.isna(top):
-        return False
-    zone_low = min(bot, top) - buffer_pts
-    zone_high = max(bot, top) + buffer_pts
-    return (high >= zone_low) and (low <= zone_high)
-
-
-def run_backtest(
+def run_sweep_backtest(
     df: pd.DataFrame,
-    strategy_mode: str = "sweep_reclaim",
+    lookback: int = 10,
+    min_sweep_pts: float = 0.0,
     rr_ratio: float = 2.0,
     sl_points: float = 250.0,
     fee_rate: float = 0.0005,
     slippage_points: float = 10.0,
     max_daily_sl: int = 4,
     skip_weekends: bool = True,
-    swing_lookback: int = 5,
-    zone_max_age: int = 40,
-    buffer_pts: float = 35.0,
-    structure_lookback: int = 15,
-    ob_mode: str = "ob_or_fvg",
     use_ema200: bool = False,
     use_eq05: bool = False,
 ) -> tuple[pd.DataFrame, dict, dict]:
-    data = add_smc_features(df, swing_lookback=swing_lookback, zone_max_age=zone_max_age)
+    data = add_sweep_features(df, lookback=lookback, min_sweep_pts=min_sweep_pts)
     trades = []
     in_position = None
     daily_sl_count: dict[str, int] = {}
 
     debug_counts = {
-        "bull_bos": int(data["bull_bos"].sum()),
-        "bear_bos": int(data["bear_bos"].sum()),
-        "bull_sweep": int(data["bull_sweep"].sum()),
-        "bear_sweep": int(data["bear_sweep"].sum()),
+        "bull_sweeps": int(data["bull_sweep"].sum()),
+        "bear_sweeps": int(data["bear_sweep"].sum()),
     }
 
-    for i in range(40, len(data)):
+    start_idx = max(lookback + 2, 30)
+    for i in range(start_idx, len(data)):
         row = data.iloc[i]
         ts = row["timestamp"]
         day_key = ts.strftime("%Y-%m-%d")
@@ -270,33 +238,7 @@ def run_backtest(
         eq_bull_ok = (pd.notna(row["eq_05"]) and row["close"] <= row["eq_05"]) if use_eq05 else True
         eq_bear_ok = (pd.notna(row["eq_05"]) and row["close"] >= row["eq_05"]) if use_eq05 else True
 
-        if strategy_mode == "sweep_reclaim":
-            bull_entry_ok = bool(row["bull_sweep"])
-            bear_entry_ok = bool(row["bear_sweep"])
-        else:
-            win_slice = data.iloc[max(0, i - structure_lookback) : i]
-            bull_struct_ok = bool(win_slice["bull_sweep"].any() or win_slice["bull_bos"].any())
-            bear_struct_ok = bool(win_slice["bear_sweep"].any() or win_slice["bear_bos"].any())
-
-            bull_ob_hit = _zone_retested(row["low"], row["high"], row["bull_ob_bot"], row["bull_ob_top"], buffer_pts)
-            bear_ob_hit = _zone_retested(row["low"], row["high"], row["bear_ob_bot"], row["bear_ob_top"], buffer_pts)
-            bull_fvg_hit = _zone_retested(row["low"], row["high"], row["bull_fvg_bot"], row["bull_fvg_top"], buffer_pts)
-            bear_fvg_hit = _zone_retested(row["low"], row["high"], row["bear_fvg_bot"], row["bear_fvg_top"], buffer_pts)
-
-            if ob_mode == "require_ob":
-                bull_poi_ok = bull_ob_hit
-                bear_poi_ok = bear_ob_hit
-            elif ob_mode == "ob_or_fvg":
-                bull_poi_ok = bull_ob_hit or bull_fvg_hit
-                bear_poi_ok = bear_ob_hit or bear_fvg_hit
-            else:
-                bull_poi_ok = bull_fvg_hit
-                bear_poi_ok = bear_fvg_hit
-
-            bull_entry_ok = bull_struct_ok and bull_poi_ok
-            bear_entry_ok = bear_struct_ok and bear_poi_ok
-
-        if bull_entry_ok and ema_bull_ok and eq_bull_ok:
+        if bool(row["bull_sweep"]) and ema_bull_ok and eq_bull_ok:
             entry_price = row["close"] + slippage_points
             in_position = {
                 "side": "LONG",
@@ -305,7 +247,7 @@ def run_backtest(
                 "tp": entry_price + (sl_points * rr_ratio),
                 "entry_time": ts,
             }
-        elif bear_entry_ok and ema_bear_ok and eq_bear_ok:
+        elif bool(row["bear_sweep"]) and ema_bear_ok and eq_bear_ok:
             entry_price = row["close"] - slippage_points
             in_position = {
                 "side": "SHORT",
@@ -350,36 +292,13 @@ def run_backtest(
 
 
 with st.sidebar:
-    st.header("Data & Strategy")
+    st.header("Data & Sweep Setup")
     days = st.slider("Lookback Days", 15, 365, 90, step=15)
     interval = st.selectbox("Timeframe", ["5m", "15m", "1h"], index=1)
-    strategy_mode = st.selectbox(
-        "Entry Model",
-        options=["sweep_reclaim", "smc_ob"],
-        format_func=lambda x: {
-            "sweep_reclaim": "Prev High/Low Sweep & Reclaim",
-            "smc_ob": "SMC BOS/Sweep + OB/FVG Retest",
-        }[x],
-        index=0,
-    )
+    lookback = st.slider("Previous High/Low Lookback (Bars)", min_value=3, max_value=50, value=10, step=1)
+    min_sweep_pts = st.number_input("Min Sweep Beyond High/Low (Pts)", min_value=0.0, max_value=300.0, value=0.0, step=5.0)
 
-    st.header("Structure & OB Settings")
-    swing_lookback = st.slider("Swing Lookback Bars", min_value=2, max_value=15, value=5, step=1)
-    ob_mode = st.selectbox(
-        "OB / FVG Mode (SMC OB mode)",
-        options=["ob_or_fvg", "require_ob", "off"],
-        format_func=lambda x: {
-            "ob_or_fvg": "OB or FVG",
-            "require_ob": "Require OB Retest Only",
-            "off": "FVG Only (OB Off)",
-        }[x],
-        index=0,
-    )
-    zone_max_age = st.slider("OB / FVG Max Age (Bars)", min_value=10, max_value=100, value=40, step=5)
-    buffer_pts = st.number_input("Zone Buffer (Points)", min_value=0.0, max_value=300.0, value=35.0, step=5.0)
-    structure_lookback = st.slider("BOS / Sweep Window (Bars)", min_value=3, max_value=30, value=15, step=1)
-
-    st.subheader("Optional Filters")
+    st.subheader("Optional Context Filters")
     use_ema200 = st.checkbox("200 EMA Trend Filter", value=False)
     use_eq05 = st.checkbox("0.5 Discount/Premium Filter", value=False)
 
@@ -393,36 +312,31 @@ with st.sidebar:
 
 col_btn1, col_btn2 = st.columns([1, 2])
 with col_btn1:
-    run_btn = st.button("Run Backtest", type="primary", use_container_width=True)
+    run_btn = st.button("Run Sweep Backtest", type="primary", use_container_width=True)
 with col_btn2:
     auto_run = st.checkbox("Auto-run on load", value=True)
 
 if run_btn or auto_run:
     try:
-        with st.spinner(f"Fetching {interval} BTC data & running backtest..."):
+        with st.spinner(f"Fetching {interval} BTC data & running sweep backtest..."):
             df_ohlc, source_used = fetch_btc_ohlcv(days=int(days), interval=interval)
-            trades_df, summary, dbg = run_backtest(
+            trades_df, summary, dbg = run_sweep_backtest(
                 df_ohlc,
-                strategy_mode=str(strategy_mode),
+                lookback=int(lookback),
+                min_sweep_pts=float(min_sweep_pts),
                 rr_ratio=float(rr_ratio),
                 sl_points=float(sl_points),
                 fee_rate=float(fee_pct) / 100.0,
                 slippage_points=float(slippage_pts),
                 max_daily_sl=int(max_daily_sl),
                 skip_weekends=bool(skip_weekends),
-                swing_lookback=int(swing_lookback),
-                zone_max_age=int(zone_max_age),
-                buffer_pts=float(buffer_pts),
-                structure_lookback=int(structure_lookback),
-                ob_mode=str(ob_mode),
                 use_ema200=bool(use_ema200),
                 use_eq05=bool(use_eq05),
             )
 
         st.caption(
             f"Source: {source_used} | Timeframe: {interval} | Candles: {len(df_ohlc)} | "
-            f"Bull BOS: {dbg['bull_bos']} | Bear BOS: {dbg['bear_bos']} | "
-            f"Bull Sweep: {dbg['bull_sweep']} | Bear Sweep: {dbg['bear_sweep']}"
+            f"Bull Sweeps: {dbg['bull_sweeps']} | Bear Sweeps: {dbg['bear_sweeps']}"
         )
 
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -439,6 +353,6 @@ if run_btn or auto_run:
             st.subheader("Recent Trades")
             st.dataframe(trades_df.tail(25), use_container_width=True)
         else:
-            st.warning("No trades triggered with current filters. Adjust lookback, buffer, or OB mode.")
+            st.warning("0 trades triggered. Try lowering Min Sweep Points or adjusting Lookback.")
     except Exception as e:
         st.error(f"Error: {e}")
