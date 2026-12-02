@@ -1,16 +1,17 @@
+import time
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC Liquidity Sweep Backtester", layout="wide")
-st.title("BTC Previous High / Low Liquidity Sweep Backtester")
+st.set_page_config(page_title="BTC 5-Year Sweep Backtester", layout="wide")
+st.title("BTC Previous High / Low Liquidity Sweep Backtester (Up to 5 Years)")
 
 
-def _to_df(rows: list[dict], limit_candles: int) -> pd.DataFrame:
+def _to_df(rows: list[dict], limit_candles: int | None = None) -> pd.DataFrame:
     if not rows:
         raise RuntimeError("No candles returned from API.")
-    df = pd.DataFrame(rows[-limit_candles:])
+    df = pd.DataFrame(rows)
     df["timestamp"] = pd.to_datetime(df["timestamp_ms"], unit="ms", utc=True)
     for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
@@ -20,63 +21,91 @@ def _to_df(rows: list[dict], limit_candles: int) -> pd.DataFrame:
         .sort_values("timestamp")
         .reset_index(drop=True)
     )
+    if limit_candles is not None and len(df) > limit_candles:
+        df = df.iloc[-limit_candles:].reset_index(drop=True)
     return df
 
 
-def fetch_from_binance(base_url: str, symbol: str, interval: str, total_needed: int) -> pd.DataFrame:
+def fetch_from_binance(
+    base_url: str,
+    symbol: str,
+    interval: str,
+    days: int,
+    max_candles: int | None = None,
+) -> pd.DataFrame:
+    mins_map = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}
+    mins = mins_map.get(interval, 15)
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - int(days * 24 * 60 * 60 * 1000)
+
     all_rows = []
-    end_time = None
-    limit_per_call = 1000
-    max_calls = 60
+    cur_start = start_ms
+    max_requests = 600  # covers ~600,000 candles max
 
-    for _ in range(max_calls):
-        if len(all_rows) >= total_needed:
+    for _ in range(max_requests):
+        if cur_start >= now_ms:
             break
-        params = {"symbol": symbol, "interval": interval, "limit": limit_per_call}
-        if end_time is not None:
-            params["endTime"] = end_time
-
-        resp = requests.get(f"{base_url}/api/v3/klines", params=params, timeout=15)
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": cur_start,
+            "endTime": now_ms,
+            "limit": 1000,
+        }
+        resp = requests.get(f"{base_url}/api/v3/klines", params=params, timeout=20)
         resp.raise_for_status()
         data = resp.json()
         if not data:
             break
 
-        batch = [
-            {
-                "timestamp_ms": r[0],
-                "open": r[1],
-                "high": r[2],
-                "low": r[3],
-                "close": r[4],
-                "volume": r[5],
-            }
-            for r in data
-        ]
-        all_rows = batch + all_rows
-        end_time = data[0][0] - 1
+        for r in data:
+            all_rows.append(
+                {
+                    "timestamp_ms": r[0],
+                    "open": r[1],
+                    "high": r[2],
+                    "low": r[3],
+                    "close": r[4],
+                    "volume": r[5],
+                }
+            )
 
-        if len(data) < limit_per_call:
+        last_open_ms = int(data[-1][0])
+        next_start = last_open_ms + (mins * 60 * 1000)
+        if next_start <= cur_start or len(data) < 1000:
+            break
+        cur_start = next_start
+
+        if max_candles is not None and len(all_rows) >= max_candles:
             break
 
-    return _to_df(all_rows, total_needed)
+    return _to_df(all_rows, limit_candles=max_candles)
 
 
-def fetch_from_bybit(interval: str, total_needed: int) -> pd.DataFrame:
-    bybit_map = {"1m": "1", "3m": "3", "5m": "5", "15m": "15", "1h": "60", "4h": "240"}
+def fetch_from_bybit(interval: str, days: int, max_candles: int | None = None) -> pd.DataFrame:
+    bybit_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240"}
+    mins_map = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}
     iv = bybit_map.get(interval, "15")
+    mins = mins_map.get(interval, 15)
+
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - int(days * 24 * 60 * 60 * 1000)
     all_rows = []
-    end_ms = None
-    max_calls = 60
+    cur_start = start_ms
+    max_requests = 600
 
-    for _ in range(max_calls):
-        if len(all_rows) >= total_needed:
+    for _ in range(max_requests):
+        if cur_start >= now_ms:
             break
-        params = {"category": "linear", "symbol": "BTCUSDT", "interval": iv, "limit": 1000}
-        if end_ms is not None:
-            params["end"] = end_ms
-
-        resp = requests.get("https://api.bybit.com/v5/market/kline", params=params, timeout=15)
+        params = {
+            "category": "linear",
+            "symbol": "BTCUSDT",
+            "interval": iv,
+            "start": cur_start,
+            "end": now_ms,
+            "limit": 1000,
+        }
+        resp = requests.get("https://api.bybit.com/v5/market/kline", params=params, timeout=20)
         resp.raise_for_status()
         payload = resp.json()
         rows = payload.get("result", {}).get("list", [])
@@ -84,37 +113,37 @@ def fetch_from_bybit(interval: str, total_needed: int) -> pd.DataFrame:
             break
 
         rows_sorted = list(reversed(rows))
-        batch = [
-            {
-                "timestamp_ms": int(r[0]),
-                "open": r[1],
-                "high": r[2],
-                "low": r[3],
-                "close": r[4],
-                "volume": r[5],
-            }
-            for r in rows_sorted
-        ]
-        all_rows = batch + all_rows
-        end_ms = int(rows_sorted[0][0]) - 1
+        for r in rows_sorted:
+            all_rows.append(
+                {
+                    "timestamp_ms": int(r[0]),
+                    "open": r[1],
+                    "high": r[2],
+                    "low": r[3],
+                    "close": r[4],
+                    "volume": r[5],
+                }
+            )
 
-        if len(rows) < 1000:
+        last_open_ms = int(rows_sorted[-1][0])
+        next_start = last_open_ms + (mins * 60 * 1000)
+        if next_start <= cur_start or len(rows) < 1000:
+            break
+        cur_start = next_start
+
+        if max_candles is not None and len(all_rows) >= max_candles:
             break
 
-    return _to_df(all_rows, total_needed)
+    return _to_df(all_rows, limit_candles=max_candles)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_btc_ohlcv(days: int = 90, interval: str = "15m") -> tuple[pd.DataFrame, str]:
-    interval_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240}
-    mins = interval_minutes.get(interval, 15)
-    total_needed = max(300, int((days * 24 * 60) / mins))
-
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_btc_ohlcv(days: int = 1825, interval: str = "1h", max_candles: int | None = None) -> tuple[pd.DataFrame, str]:
     errors = []
     for label, fn in [
-        ("Binance Global", lambda: fetch_from_binance("https://api.binance.com", "BTCUSDT", interval, total_needed)),
-        ("Binance US", lambda: fetch_from_binance("https://api.binance.us", "BTCUSD", interval, total_needed)),
-        ("Bybit Linear", lambda: fetch_from_bybit(interval, total_needed)),
+        ("Binance Global", lambda: fetch_from_binance("https://api.binance.com", "BTCUSDT", interval, days, max_candles)),
+        ("Binance US", lambda: fetch_from_binance("https://api.binance.us", "BTCUSD", interval, days, max_candles)),
+        ("Bybit Linear", lambda: fetch_from_bybit(interval, days, max_candles)),
     ]:
         try:
             df = fn()
@@ -132,13 +161,10 @@ def add_sweep_features(df: pd.DataFrame, lookback: int = 10, min_sweep_pts: floa
     out["prev_low"] = out["low"].rolling(lookback).min().shift(1)
     out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    # Sweep previous low and close back above it -> Long entry signal
     out["bull_sweep"] = (
         (out["low"] < (out["prev_low"] - min_sweep_pts))
         & (out["close"] > out["prev_low"])
     )
-
-    # Sweep previous high and close back below it -> Short entry signal
     out["bear_sweep"] = (
         (out["high"] > (out["prev_high"] + min_sweep_pts))
         & (out["close"] < out["prev_high"])
@@ -292,9 +318,17 @@ def run_sweep_backtest(
 
 
 with st.sidebar:
-    st.header("Data & Sweep Setup")
-    days = st.slider("Lookback Days", 15, 365, 90, step=15)
-    interval = st.selectbox("Timeframe", ["5m", "15m", "1h"], index=1)
+    st.header("Data & 5-Year Range")
+    days = st.slider("Lookback Days (1825 = 5 Years)", min_value=30, max_value=1825, value=1825, step=30)
+    interval = st.selectbox("Timeframe", ["1h", "4h", "15m", "5m"], index=0)
+    cap_candles = st.selectbox(
+        "Candle Cap (Speed vs Full History)",
+        options=[50000, 100000, 200000, None],
+        format_func=lambda x: "All Candles (Slow on 5m)" if x is None else f"Last {x:,} Candles",
+        index=1,
+    )
+
+    st.header("Previous High/Low Sweep Setup")
     lookback = st.slider("Previous High/Low Lookback (Bars)", min_value=3, max_value=50, value=10, step=1)
     min_sweep_pts = st.number_input("Min Sweep Beyond High/Low (Pts)", min_value=0.0, max_value=300.0, value=0.0, step=5.0)
 
@@ -303,7 +337,7 @@ with st.sidebar:
     use_eq05 = st.checkbox("0.5 Discount/Premium Filter", value=False)
 
     st.header("Risk & Friction")
-    sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=2500.0, value=250.0, step=25.0)
+    sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=3000.0, value=300.0, step=25.0)
     rr_ratio = st.number_input("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
     fee_pct = st.number_input("Fee per side (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
     slippage_pts = st.number_input("Slippage (Points)", min_value=0.0, max_value=200.0, value=10.0, step=5.0)
@@ -312,14 +346,18 @@ with st.sidebar:
 
 col_btn1, col_btn2 = st.columns([1, 2])
 with col_btn1:
-    run_btn = st.button("Run Sweep Backtest", type="primary", use_container_width=True)
+    run_btn = st.button("Run 5-Year Backtest", type="primary", use_container_width=True)
 with col_btn2:
-    auto_run = st.checkbox("Auto-run on load", value=True)
+    auto_run = st.checkbox("Auto-run on load", value=False)
 
 if run_btn or auto_run:
     try:
-        with st.spinner(f"Fetching {interval} BTC data & running sweep backtest..."):
-            df_ohlc, source_used = fetch_btc_ohlcv(days=int(days), interval=interval)
+        with st.spinner(f"Fetching up to {days} days ({interval}) BTC data & running sweep backtest..."):
+            df_ohlc, source_used = fetch_btc_ohlcv(
+                days=int(days),
+                interval=interval,
+                max_candles=cap_candles,
+            )
             trades_df, summary, dbg = run_sweep_backtest(
                 df_ohlc,
                 lookback=int(lookback),
@@ -334,9 +372,11 @@ if run_btn or auto_run:
                 use_eq05=bool(use_eq05),
             )
 
+        start_dt = df_ohlc["timestamp"].iloc[0].strftime("%Y-%m-%d")
+        end_dt = df_ohlc["timestamp"].iloc[-1].strftime("%Y-%m-%d")
         st.caption(
-            f"Source: {source_used} | Timeframe: {interval} | Candles: {len(df_ohlc)} | "
-            f"Bull Sweeps: {dbg['bull_sweeps']} | Bear Sweeps: {dbg['bear_sweeps']}"
+            f"Source: {source_used} | Range: {start_dt} to {end_dt} | Timeframe: {interval} | "
+            f"Candles: {len(df_ohlc):,} | Bull Sweeps: {dbg['bull_sweeps']} | Bear Sweeps: {dbg['bear_sweeps']}"
         )
 
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -353,6 +393,6 @@ if run_btn or auto_run:
             st.subheader("Recent Trades")
             st.dataframe(trades_df.tail(25), use_container_width=True)
         else:
-            st.warning("0 trades triggered. Try lowering Min Sweep Points or adjusting Lookback.")
+            st.warning("0 trades triggered with current settings.")
     except Exception as e:
         st.error(f"Error: {e}")
