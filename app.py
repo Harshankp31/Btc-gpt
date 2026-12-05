@@ -4,8 +4,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="BTC 5-Year Sweep Backtester", layout="wide")
-st.title("BTC Previous High / Low Liquidity Sweep Backtester (Up to 5 Years)")
+st.set_page_config(page_title="BTC LuxAlgo SMC Backtester", layout="wide")
+st.title("BTC LuxAlgo SMC & Liquidity Sweep Backtester (Up to 5 Years)")
 
 
 def _to_df(rows: list[dict], limit_candles: int | None = None) -> pd.DataFrame:
@@ -34,13 +34,13 @@ def fetch_from_binance(
     max_candles: int | None = None,
 ) -> pd.DataFrame:
     mins_map = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}
-    mins = mins_map.get(interval, 15)
+    mins = mins_map.get(interval, 60)
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - int(days * 24 * 60 * 60 * 1000)
 
     all_rows = []
     cur_start = start_ms
-    max_requests = 600  # covers ~600,000 candles max
+    max_requests = 600
 
     for _ in range(max_requests):
         if cur_start >= now_ms:
@@ -85,8 +85,8 @@ def fetch_from_binance(
 def fetch_from_bybit(interval: str, days: int, max_candles: int | None = None) -> pd.DataFrame:
     bybit_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240"}
     mins_map = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}
-    iv = bybit_map.get(interval, "15")
-    mins = mins_map.get(interval, 15)
+    iv = bybit_map.get(interval, "60")
+    mins = mins_map.get(interval, 60)
 
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - int(days * 24 * 60 * 60 * 1000)
@@ -155,51 +155,139 @@ def fetch_btc_ohlcv(days: int = 1825, interval: str = "1h", max_candles: int | N
     raise RuntimeError("All data sources failed -> " + " | ".join(errors))
 
 
-def add_sweep_features(df: pd.DataFrame, lookback: int = 10, min_sweep_pts: float = 0.0) -> pd.DataFrame:
+def add_luxalgo_smc_features(
+    df: pd.DataFrame,
+    internal_len: int = 5,
+    swing_len: int = 20,
+    atr_mult: float = 2.0,
+    ob_max_age: int = 35,
+) -> pd.DataFrame:
     out = df.copy()
-    out["prev_high"] = out["high"].rolling(lookback).max().shift(1)
-    out["prev_low"] = out["low"].rolling(lookback).min().shift(1)
-    out["ema_200"] = out["close"].ewm(span=200, adjust=False).mean()
 
-    out["bull_sweep"] = (
-        (out["low"] < (out["prev_low"] - min_sweep_pts))
-        & (out["close"] > out["prev_low"])
-    )
-    out["bear_sweep"] = (
-        (out["high"] > (out["prev_high"] + min_sweep_pts))
-        & (out["close"] < out["prev_high"])
-    )
+    # True Range & ATR(14) for volatility-normalized OB filtering (LuxAlgo style)
+    tr = pd.concat(
+        [
+            out["high"] - out["low"],
+            (out["high"] - out["close"].shift(1)).abs(),
+            (out["low"] - out["close"].shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["atr"] = tr.ewm(span=14, adjust=False).mean()
+    out["bar_range"] = out["high"] - out["low"]
+    out["valid_ob_candle"] = out["bar_range"] <= (out["atr"] * atr_mult)
 
-    range_high = out["high"].rolling(30).max()
-    range_low = out["low"].rolling(30).min()
-    out["eq_05"] = range_low + 0.5 * (range_high - range_low)
+    # Internal & Swing highs/lows (non-lookahead trailing windows)
+    out["int_high"] = out["high"].rolling(internal_len).max().shift(1)
+    out["int_low"] = out["low"].rolling(internal_len).min().shift(1)
+
+    out["sw_high"] = out["high"].rolling(swing_len).max().shift(1)
+    out["sw_low"] = out["low"].rolling(swing_len).min().shift(1)
+
+    # Internal BOS & CHoCH tracking
+    trend = 0  # 1 = bullish, -1 = bearish
+    bull_bos = np.zeros(len(out), dtype=bool)
+    bear_bos = np.zeros(len(out), dtype=bool)
+    bull_choch = np.zeros(len(out), dtype=bool)
+    bear_choch = np.zeros(len(out), dtype=bool)
+
+    closes = out["close"].to_numpy()
+    prev_closes = out["close"].shift(1).to_numpy()
+    ih = out["int_high"].to_numpy()
+    il = out["int_low"].to_numpy()
+
+    for i in range(1, len(out)):
+        if pd.notna(ih[i]) and closes[i] > ih[i] and prev_closes[i] <= ih[i]:
+            if trend == -1:
+                bull_choch[i] = True
+            else:
+                bull_bos[i] = True
+            trend = 1
+        elif pd.notna(il[i]) and closes[i] < il[i] and prev_closes[i] >= il[i]:
+            if trend == 1:
+                bear_choch[i] = True
+            else:
+                bear_bos[i] = True
+            trend = -1
+
+    out["bull_bos"] = bull_bos
+    out["bear_bos"] = bear_bos
+    out["bull_choch"] = bull_choch
+    out["bear_choch"] = bear_choch
+
+    # Liquidity Sweeps on Swing High / Swing Low
+    out["bull_sweep"] = (out["low"] < out["sw_low"]) & (out["close"] > out["sw_low"])
+    out["bear_sweep"] = (out["high"] > out["sw_high"]) & (out["close"] < out["sw_high"])
+
+    # Order Blocks formed on valid structure shift / BOS
+    bull_ob_hi = np.where((out["bull_bos"] | out["bull_choch"]) & out["valid_ob_candle"].shift(1).fillna(False), out["high"].shift(1), np.nan)
+    bull_ob_lo = np.where((out["bull_bos"] | out["bull_choch"]) & out["valid_ob_candle"].shift(1).fillna(False), out["low"].shift(1), np.nan)
+    bear_ob_hi = np.where((out["bear_bos"] | out["bear_choch"]) & out["valid_ob_candle"].shift(1).fillna(False), out["high"].shift(1), np.nan)
+    bear_ob_lo = np.where((out["bear_bos"] | out["bear_choch"]) & out["valid_ob_candle"].shift(1).fillna(False), out["low"].shift(1), np.nan)
+
+    out["bull_ob_top"] = pd.Series(bull_ob_hi, index=out.index).ffill(limit=ob_max_age)
+    out["bull_ob_bot"] = pd.Series(bull_ob_lo, index=out.index).ffill(limit=ob_max_age)
+    out["bear_ob_top"] = pd.Series(bear_ob_hi, index=out.index).ffill(limit=ob_max_age)
+    out["bear_ob_bot"] = pd.Series(bear_ob_lo, index=out.index).ffill(limit=ob_max_age)
+
+    # 0.5 Equilibrium (Discount < 0.5 < Premium)
+    range_hi = out["high"].rolling(swing_len).max()
+    range_lo = out["low"].rolling(swing_len).min()
+    out["eq_05"] = range_lo + 0.5 * (range_hi - range_lo)
     return out
 
 
-def run_sweep_backtest(
+def _in_zone(row: pd.Series, bot: float, top: float, buffer_pts: float, mitigation_mode: str) -> bool:
+    if pd.isna(bot) or pd.isna(top):
+        return False
+    z_low = min(bot, top) - buffer_pts
+    z_high = max(bot, top) + buffer_pts
+    if mitigation_mode == "Close":
+        # Candle body/close inside or crossing zone
+        return (row["close"] >= z_low) and (row["close"] <= z_high)
+    # High/Low wick touch inside zone
+    return (row["high"] >= z_low) and (row["low"] <= z_high)
+
+
+def run_luxalgo_backtest(
     df: pd.DataFrame,
-    lookback: int = 10,
-    min_sweep_pts: float = 0.0,
+    setup_mode: str = "sweep_plus_smc",  # "sweep_only" | "sweep_plus_smc" | "choch_ob"
+    internal_len: int = 5,
+    swing_len: int = 20,
+    atr_mult: float = 2.0,
+    ob_max_age: int = 35,
+    ob_buffer_pts: float = 30.0,
+    mitigation_mode: str = "High/Low",
+    structure_window: int = 12,
+    use_eq05: bool = False,
     rr_ratio: float = 2.0,
-    sl_points: float = 250.0,
+    sl_points: float = 300.0,
     fee_rate: float = 0.0005,
     slippage_points: float = 10.0,
     max_daily_sl: int = 4,
     skip_weekends: bool = True,
-    use_ema200: bool = False,
-    use_eq05: bool = False,
 ) -> tuple[pd.DataFrame, dict, dict]:
-    data = add_sweep_features(df, lookback=lookback, min_sweep_pts=min_sweep_pts)
+    data = add_luxalgo_smc_features(
+        df,
+        internal_len=internal_len,
+        swing_len=swing_len,
+        atr_mult=atr_mult,
+        ob_max_age=ob_max_age,
+    )
     trades = []
     in_position = None
     daily_sl_count: dict[str, int] = {}
 
     debug_counts = {
-        "bull_sweeps": int(data["bull_sweep"].sum()),
-        "bear_sweeps": int(data["bear_sweep"].sum()),
+        "bull_sweep": int(data["bull_sweep"].sum()),
+        "bear_sweep": int(data["bear_sweep"].sum()),
+        "bull_choch": int(data["bull_choch"].sum()),
+        "bear_choch": int(data["bear_choch"].sum()),
+        "bull_bos": int(data["bull_bos"].sum()),
+        "bear_bos": int(data["bear_bos"].sum()),
     }
 
-    start_idx = max(lookback + 2, 30)
+    start_idx = max(swing_len + 2, 25)
     for i in range(start_idx, len(data)):
         row = data.iloc[i]
         ts = row["timestamp"]
@@ -259,12 +347,29 @@ def run_sweep_backtest(
         if daily_sl_count.get(day_key, 0) >= max_daily_sl:
             continue
 
-        ema_bull_ok = (pd.notna(row["ema_200"]) and row["close"] > row["ema_200"]) if use_ema200 else True
-        ema_bear_ok = (pd.notna(row["ema_200"]) and row["close"] < row["ema_200"]) if use_ema200 else True
-        eq_bull_ok = (pd.notna(row["eq_05"]) and row["close"] <= row["eq_05"]) if use_eq05 else True
-        eq_bear_ok = (pd.notna(row["eq_05"]) and row["close"] >= row["eq_05"]) if use_eq05 else True
+        win_slice = data.iloc[max(0, i - structure_window) : i]
+        recent_bull_shift = bool(win_slice["bull_choch"].any() or win_slice["bull_bos"].any())
+        recent_bear_shift = bool(win_slice["bear_choch"].any() or win_slice["bear_bos"].any())
+        recent_bull_sweep = bool(win_slice["bull_sweep"].any())
+        recent_bear_sweep = bool(win_slice["bear_sweep"].any())
 
-        if bool(row["bull_sweep"]) and ema_bull_ok and eq_bull_ok:
+        bull_ob_hit = _in_zone(row, row["bull_ob_bot"], row["bull_ob_top"], ob_buffer_pts, mitigation_mode)
+        bear_ob_hit = _in_zone(row, row["bear_ob_bot"], row["bear_ob_top"], ob_buffer_pts, mitigation_mode)
+
+        eq_long_ok = (pd.notna(row["eq_05"]) and row["close"] <= row["eq_05"]) if use_eq05 else True
+        eq_short_ok = (pd.notna(row["eq_05"]) and row["close"] >= row["eq_05"]) if use_eq05 else True
+
+        if setup_mode == "sweep_only":
+            long_sig = bool(row["bull_sweep"])
+            short_sig = bool(row["bear_sweep"])
+        elif setup_mode == "choch_ob":
+            long_sig = bool(recent_bull_shift and bull_ob_hit)
+            short_sig = bool(recent_bear_shift and bear_ob_hit)
+        else:  # "sweep_plus_smc"
+            long_sig = bool((row["bull_sweep"] or (recent_bull_sweep and bull_ob_hit)) and (recent_bull_shift or row["bull_sweep"]))
+            short_sig = bool((row["bear_sweep"] or (recent_bear_sweep and bear_ob_hit)) and (recent_bear_shift or row["bear_sweep"]))
+
+        if long_sig and eq_long_ok:
             entry_price = row["close"] + slippage_points
             in_position = {
                 "side": "LONG",
@@ -273,7 +378,7 @@ def run_sweep_backtest(
                 "tp": entry_price + (sl_points * rr_ratio),
                 "entry_time": ts,
             }
-        elif bool(row["bear_sweep"]) and ema_bear_ok and eq_bear_ok:
+        elif short_sig and eq_short_ok:
             entry_price = row["close"] - slippage_points
             in_position = {
                 "side": "SHORT",
@@ -318,25 +423,37 @@ def run_sweep_backtest(
 
 
 with st.sidebar:
-    st.header("Data & 5-Year Range")
-    days = st.slider("Lookback Days (1825 = 5 Years)", min_value=30, max_value=1825, value=1825, step=30)
+    st.header("1. Data & 5-Year Range")
+    days = st.slider("Lookback Days (1825 = 5 Yrs)", min_value=30, max_value=1825, value=1825, step=30)
     interval = st.selectbox("Timeframe", ["1h", "4h", "15m", "5m"], index=0)
     cap_candles = st.selectbox(
-        "Candle Cap (Speed vs Full History)",
+        "Candle Cap",
         options=[50000, 100000, 200000, None],
-        format_func=lambda x: "All Candles (Slow on 5m)" if x is None else f"Last {x:,} Candles",
+        format_func=lambda x: "All Candles" if x is None else f"Last {x:,} Candles",
         index=1,
     )
 
-    st.header("Previous High/Low Sweep Setup")
-    lookback = st.slider("Previous High/Low Lookback (Bars)", min_value=3, max_value=50, value=10, step=1)
-    min_sweep_pts = st.number_input("Min Sweep Beyond High/Low (Pts)", min_value=0.0, max_value=300.0, value=0.0, step=5.0)
+    st.header("2. LuxAlgo SMC Settings")
+    setup_mode = st.selectbox(
+        "Entry Model",
+        options=["sweep_plus_smc", "sweep_only", "choch_ob"],
+        format_func=lambda x: {
+            "sweep_plus_smc": "Sweep + SMC Structure/OB",
+            "sweep_only": "Liquidity Sweep Only",
+            "choch_ob": "CHoCH/BOS + Order Block",
+        }[x],
+        index=0,
+    )
+    internal_len = st.slider("Internal Structure Length", min_value=2, max_value=15, value=5, step=1)
+    swing_len = st.slider("Swing High/Low Length", min_value=5, max_value=60, value=20, step=5)
+    atr_mult = st.slider("ATR OB Filter Multiplier", min_value=1.0, max_value=4.0, value=2.0, step=0.25)
+    ob_max_age = st.slider("OB Max Age (Bars)", min_value=10, max_value=100, value=35, step=5)
+    ob_buffer_pts = st.number_input("OB Zone Buffer (Points)", min_value=0.0, max_value=300.0, value=30.0, step=5.0)
+    mitigation_mode = st.selectbox("OB Mitigation Mode", ["High/Low", "Close"], index=0)
+    structure_window = st.slider("Structure Lookback (Bars)", min_value=3, max_value=30, value=12, step=1)
+    use_eq05 = st.checkbox("0.5 Discount / Premium Filter", value=False)
 
-    st.subheader("Optional Context Filters")
-    use_ema200 = st.checkbox("200 EMA Trend Filter", value=False)
-    use_eq05 = st.checkbox("0.5 Discount/Premium Filter", value=False)
-
-    st.header("Risk & Friction")
+    st.header("3. Risk & Fees")
     sl_points = st.number_input("Stop Loss (BTC Points)", min_value=50.0, max_value=3000.0, value=300.0, step=25.0)
     rr_ratio = st.number_input("Risk : Reward Ratio", min_value=1.0, max_value=5.0, value=2.0, step=0.25)
     fee_pct = st.number_input("Fee per side (%)", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
@@ -346,37 +463,43 @@ with st.sidebar:
 
 col_btn1, col_btn2 = st.columns([1, 2])
 with col_btn1:
-    run_btn = st.button("Run 5-Year Backtest", type="primary", use_container_width=True)
+    run_btn = st.button("Run Backtest", type="primary", use_container_width=True)
 with col_btn2:
     auto_run = st.checkbox("Auto-run on load", value=False)
 
 if run_btn or auto_run:
     try:
-        with st.spinner(f"Fetching up to {days} days ({interval}) BTC data & running sweep backtest..."):
+        with st.spinner("Fetching BTC data & running LuxAlgo SMC backtest..."):
             df_ohlc, source_used = fetch_btc_ohlcv(
                 days=int(days),
                 interval=interval,
                 max_candles=cap_candles,
             )
-            trades_df, summary, dbg = run_sweep_backtest(
+            trades_df, summary, dbg = run_luxalgo_backtest(
                 df_ohlc,
-                lookback=int(lookback),
-                min_sweep_pts=float(min_sweep_pts),
+                setup_mode=str(setup_mode),
+                internal_len=int(internal_len),
+                swing_len=int(swing_len),
+                atr_mult=float(atr_mult),
+                ob_max_age=int(ob_max_age),
+                ob_buffer_pts=float(ob_buffer_pts),
+                mitigation_mode=str(mitigation_mode),
+                structure_window=int(structure_window),
+                use_eq05=bool(use_eq05),
                 rr_ratio=float(rr_ratio),
                 sl_points=float(sl_points),
                 fee_rate=float(fee_pct) / 100.0,
                 slippage_points=float(slippage_pts),
                 max_daily_sl=int(max_daily_sl),
                 skip_weekends=bool(skip_weekends),
-                use_ema200=bool(use_ema200),
-                use_eq05=bool(use_eq05),
             )
 
         start_dt = df_ohlc["timestamp"].iloc[0].strftime("%Y-%m-%d")
         end_dt = df_ohlc["timestamp"].iloc[-1].strftime("%Y-%m-%d")
         st.caption(
-            f"Source: {source_used} | Range: {start_dt} to {end_dt} | Timeframe: {interval} | "
-            f"Candles: {len(df_ohlc):,} | Bull Sweeps: {dbg['bull_sweeps']} | Bear Sweeps: {dbg['bear_sweeps']}"
+            f"Source: {source_used} | Range: {start_dt} to {end_dt} | TF: {interval} | "
+            f"Candles: {len(df_ohlc):,} | Sweeps: {dbg['bull_sweep']}L / {dbg['bear_sweep']}S | "
+            f"CHoCH: {dbg['bull_choch']}L / {dbg['bear_choch']}S | BOS: {dbg['bull_bos']}L / {dbg['bear_bos']}S"
         )
 
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -393,6 +516,6 @@ if run_btn or auto_run:
             st.subheader("Recent Trades")
             st.dataframe(trades_df.tail(25), use_container_width=True)
         else:
-            st.warning("0 trades triggered with current settings.")
+            st.warning("0 trades triggered. Adjust Swing Length, OB Buffer, or Entry Model.")
     except Exception as e:
         st.error(f"Error: {e}")
